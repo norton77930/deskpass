@@ -64,7 +64,7 @@ async function sentMethods(harness: Harness): Promise<string[]> {
 
 test("ticket 110: the helper is in the blocked tier under its name and under the old install's name", () => {
   for (const app of ["C:\\Deskpass\\dist\\deskpass-helper.exe", "C:\\Old\\dist\\computer-use-helper.exe", "C:\\Old\\dist\\Computer-Use-Helper.EXE"]) {
-    assert.deepEqual(classifyApp(app, []), { tier: "blocked", why: "it is part of Deskpass itself" }, app);
+    assert.deepEqual(classifyApp(app, []), { tier: "blocked", why: "it is part of Deskpass itself", groups: ["deskpass"] }, app);
   }
 });
 
@@ -323,7 +323,7 @@ const CHARACTERIZED: Characterized[] = [
 
 test("ticket 111: every app keeps the built-in tier it had before the matching was shared", () => {
   for (const [app, family, tier, why] of CHARACTERIZED) {
-    assert.deepEqual(classifyApp(app, [], undefined, family), { tier, why }, `${app} ${family ?? ""}`);
+    assert.deepEqual((({ tier, why }) => ({ tier, why }))(classifyApp(app, [], undefined, family)), { tier, why }, `${app} ${family ?? ""}`);
   }
 });
 
@@ -340,9 +340,9 @@ test("ticket 111: every built-in group has a zh-TW name and reason (by its id) n
 });
 
 test("ticket 111: builtInTierOf names an app's built-in tier and group by its identity key and executable", () => {
-  assert.deepEqual(builtInTierOf("package:microsoft.windowsterminal_8wekyb3d8bbwe", ""), { tier: "blocked", group: "terminal", why: "it is a command shell or terminal, which can run any program" });
+  assert.deepEqual(builtInTierOf("package:microsoft.windowsterminal_8wekyb3d8bbwe", ""), { tier: "blocked", group: "terminal", groups: ["terminal"], why: "it is a command shell or terminal, which can run any program" });
   assert.deepEqual(builtInTierOf("package:microsoft.windowsterminalpreview_8wekyb3d8bbwe", "Windows Terminal Preview")?.tier, "blocked");
-  assert.deepEqual(builtInTierOf("signer:CN=Google LLC|chrome.exe", ""), { tier: "high", group: "browser", why: "a web browser" });
+  assert.deepEqual(builtInTierOf("signer:CN=Google LLC|chrome.exe", ""), { tier: "high", group: "browser", groups: ["browser"], why: "a web browser" });
   assert.deepEqual(builtInTierOf("c:\\deskpass\\dist\\deskpass-helper.exe", "")?.group, "deskpass");
   assert.equal(builtInTierOf("c:\\windows\\explorer.exe", "C:\\Windows\\explorer.exe")?.tier, "high");
   // A package's executable counts as it does in the approval check.

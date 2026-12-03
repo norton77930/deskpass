@@ -128,6 +128,16 @@ mod restore {
     pub unsafe fn end_late_watches(_target: windows::Win32::Foundation::HWND) {}
 }
 
+/// The SendInput `input.rs` records as the helper's own input (ticket 163); these tests take no
+/// background action, so nothing reads what it would record.
+mod nudge {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+
+    pub unsafe fn send_input(inputs: &[INPUT], size: i32) -> u32 {
+        SendInput(inputs, size)
+    }
+}
+
 #[allow(dead_code)]
 #[path = "../src/clipboard.rs"]
 mod clipboard;

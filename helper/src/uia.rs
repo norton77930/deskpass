@@ -588,7 +588,12 @@ fn action_timeout(what: Waiting) -> Failure {
             "The app took the action, but did not answer the UI Automation request for the element's new state within {seconds} seconds. Do not repeat the action: take a screenshot to check its result."
         ),
     };
-    ("input_failed".to_string(), message).into()
+    // Action-id ticket 01: before the action's own call nothing was sent; from it on it may have been.
+    let failure = Failure::from(("input_failed".to_string(), message));
+    match what {
+        Waiting::Aim | Waiting::Prepare => failure.with_input_sent(false),
+        Waiting::Act | Waiting::ReadBack => failure,
+    }
 }
 
 /// The failure of an element action whose worker gave no answer.
@@ -854,6 +859,12 @@ where
     J: FnOnce(&IUIAutomation, &IUIAutomationElement, &Step) -> Result<Value, Failure> + Send + 'static,
 {
     let _prepared = unsafe { delivery.prepare(hwnd) }?;
+    // Ticket 163: when the helper's own input is the newest (its ALT tap for a foreground switch,
+    // say), a child process's zero move first, so the Win32 proxy does not front the target while
+    // the helper may set the foreground. Before the wait, so the user's idle is still checked last.
+    if delivery == Delivery::Background {
+        crate::nudge::before_background_action();
+    }
     // Ticket 149: once the checks passed, a background action waits for the user to stop typing
     // and release the mouse (at most `idle::WAIT_CAP`); a stop meanwhile does nothing. The user's
     // window is read after the wait: the user may have switched windows during it.
@@ -2965,10 +2976,13 @@ fn describe(element: &Cached, read_value: impl FnOnce() -> Option<String>, depth
     let read_only = element.value_read_only;
     let settable = read_only == Some(false);
     let Cached { invoke, toggle, expand: expand_state, selected, scroll_item, enabled, focused, focusable, .. } = *element;
-    // Numbered: any ability. Interactive (what `interactive_only` keeps): any but scroll_into_view,
-    // which Chromium gives almost every element.
-    let interactive = INTERACTIVE.contains(&control.0) || invoke || toggle.is_some() || settable || expand_state.is_some() || selected.is_some() || focusable;
-    let actionable = interactive || scroll_item;
+    // Numbered: an interactive control type or any pattern. Interactive (what `interactive_only`
+    // keeps): numbered for more than scroll_into_view, which Chromium gives almost every element,
+    // or keyboard focusable as well. Ticket 167: keyboard focus alone numbers nothing, as before
+    // followups 03; every plain Win32 child window is focusable.
+    let able = INTERACTIVE.contains(&control.0) || invoke || toggle.is_some() || settable || expand_state.is_some() || selected.is_some();
+    let actionable = able || scroll_item;
+    let interactive = able || (actionable && focusable);
     if !actionable {
         if name.is_empty() {
             return Seen::Hidden;
@@ -3974,6 +3988,12 @@ mod tests {
         }
         // A read-only value alone is not more than a scroll.
         assert!(!shown(&Cached { value_read_only: Some(true), ..pane() }).2);
+        // Ticket 167: keyboard focus alone does not number an element (a plain Win32 child window
+        // is focusable); it makes a numbered one interactive, as numbering stood before followups 03.
+        let focus_only = Cached { focusable: true, scroll_item: false, ..pane() };
+        let (line, actionable, interactive) = shown(&focus_only);
+        assert!(!actionable && !interactive, "{line}");
+        assert_eq!(line["actions"], json!([]), "{line}");
     }
 
     /// `get_ui_tree` takes what a walk has reached when its time is up, and a walk left behind
@@ -4393,6 +4413,18 @@ mod tests {
 
         let prepare = super::action_timeout(Waiting::Prepare).message;
         assert!(prepare.contains("was not done") && !prepare.contains("may still perform"), "{prepare}");
+    }
+
+    /// Action-id ticket 01: an element action's timeout says whether input was sent: not before the
+    /// action's own call (aiming, preparing), possibly after it (the action, the read back).
+    #[test]
+    fn an_element_action_timeout_marks_input_not_sent_only_before_the_action_itself() {
+        let sent = |what: super::Waiting| super::action_timeout(what).data.and_then(|data| data.get("input_sent").and_then(|value| value.as_bool()));
+        assert_eq!(sent(super::Waiting::Aim), Some(false));
+        assert_eq!(sent(super::Waiting::Prepare), Some(false));
+        assert_eq!(sent(super::Waiting::Act), None);
+        assert_eq!(sent(super::Waiting::ReadBack), None);
+        assert_eq!(super::late_action_timeout().data, None);
     }
 
     /// Review minor 3: a stop after the action says it was taken and is not to be repeated.

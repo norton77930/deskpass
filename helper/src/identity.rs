@@ -152,6 +152,11 @@ fn process_package_family(pid: u32, path: &str) -> Option<String> {
     if !running.eq_ignore_ascii_case(path) {
         return None;
     }
+    package_family_of(pid)
+}
+
+/// Terminal-unlock ticket 05: the package family of process `pid`, when it is packaged.
+pub(crate) fn package_family_of(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut length = 0u32;

@@ -14,6 +14,8 @@ export const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Scri
 
 export interface FakeHandler {
   delayMs?: number;
+  /** The step is held until this file appears; its JSON is the rest of the step (see test/fake-helper.mjs). */
+  waitFor?: string;
   result?: unknown;
   error?: { code: string; message: string; data?: Record<string, unknown> };
   events?: { event: string; data?: unknown }[];
@@ -67,6 +69,11 @@ export function textContent(result: { content?: unknown }): string {
     })
     .map((block) => block.text)
     .join("\n");
+}
+
+/** Live finding L1: `textContent` of a failure without its last line when that is the outcome line (`sent: ..., outcome: ... - ...`, or `sent: ..., outcome: ....` with no advice). */
+export function unlabelledText(result: { content?: unknown }): string {
+  return textContent(result).replace(/\r?\nsent: (true|false), outcome: (not_performed|partial|unknown)(?: - [^\r\n]*|\.)$/, "");
 }
 
 async function prepareScript(script: FakeScript): Promise<{ dir: string; scriptPath: string; logPath: string; argsPath: string }> {

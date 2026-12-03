@@ -60,7 +60,7 @@ export interface Raised {
   created_at: string;
 }
 
-type Signed<T> = T & { mac: string };
+export type Signed<T> = T & { mac: string };
 
 /** What the helper's `grant_mac` said about its key: `created` for a key it had to make where there was none. */
 export type KeyState = "ok" | "created" | "lost_recreated";
@@ -69,7 +69,10 @@ export type KeyState = "ok" | "created" | "lost_recreated";
 export type MacEntry =
   | { kind: "grant"; fields: Grant }
   | { kind: "raised"; fields: Raised }
-  | { kind: "file"; fields: { version: number; generation: number; grant_macs: string[]; raised_macs: string[] } };
+  | { kind: "file"; fields: { version: number; generation: number; grant_macs: string[]; raised_macs: string[] } }
+  /** Terminal-unlock ticket 01: an entry of unlocks.json and that file itself (src/unlocks.ts). */
+  | { kind: "unlock"; fields: { key: string; created_at: string } }
+  | { kind: "unlock_file"; fields: { version: number; generation: number; unlock_macs: string[] } };
 
 /**
  * Sends `grant_mac` to the helper: `{ entries }` → `{ macs, key_state }`. Ticket 95: the helper keeps
@@ -81,7 +84,7 @@ export type GrantMac = (params: { entries: MacEntry[] }) => Promise<unknown>;
 const GRANT_FIELDS = ["key", "display_name", "path", "created_at", "last_used_at"] as const;
 const RAISED_FIELDS = ["key", "tier", "created_at"] as const;
 const RAISED_TIERS: readonly Tier[] = ["normal", "high", "blocked"];
-const MAC_PATTERN = /^[0-9a-f]{64}$/;
+export const MAC_PATTERN = /^[0-9a-f]{64}$/;
 /** A lone surrogate: JSON text the helper could not read back. */
 const LONE_SURROGATE = /\p{Cs}/u;
 
@@ -90,7 +93,7 @@ function wellFormed(text: string): string {
   return text.replace(/\p{Cs}/gu, "�");
 }
 /** The longest `key` a log event repeats; a hand-made entry's key can be anything. */
-const LOGGED_KEY_MAX = 300;
+export const LOGGED_KEY_MAX = 300;
 
 /** Only an app with an identity can be always allowed: a signer's or a package's key, never a path. */
 export function isSignedKey(key: string): boolean {
@@ -540,7 +543,7 @@ function keyOf(value: unknown): string | null {
 }
 
 /** An entry's stored `mac` when it is 64 hex digits, else null. */
-function macOf(value: unknown): string | null {
+export function macOf(value: unknown): string | null {
   const mac = typeof value === "object" && value !== null ? (value as { mac?: unknown }).mac : undefined;
   return typeof mac === "string" && MAC_PATTERN.test(mac) ? mac : null;
 }
@@ -575,7 +578,7 @@ function parseFile(text: string): ParsedFile | null {
  * An entry with exactly `fields` and `mac`, every one a string without a lone surrogate, the key
  * not empty and the MAC 64 hex digits; else null.
  */
-function readEntry<T>(value: unknown, fields: readonly string[]): Signed<T> | null {
+export function readEntry<T>(value: unknown, fields: readonly string[]): Signed<T> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const entry = value as Record<string, unknown>;
   const names = Object.keys(entry);
@@ -586,7 +589,7 @@ function readEntry<T>(value: unknown, fields: readonly string[]): Signed<T> | nu
 }
 
 /** The helper's MACs for `entries`, or null when its answer is an error or out of shape. */
-async function askMacs(mac: GrantMac, entries: MacEntry[]): Promise<{ macs: string[]; keyState: KeyState } | null> {
+export async function askMacs(mac: GrantMac, entries: MacEntry[]): Promise<{ macs: string[]; keyState: KeyState } | null> {
   let answer: unknown;
   try {
     answer = await mac({ entries });
@@ -601,14 +604,14 @@ async function askMacs(mac: GrantMac, entries: MacEntry[]): Promise<{ macs: stri
 }
 
 /** Compares two MACs (64 hex digits each) in time that does not depend on where they differ. */
-function sameMac(stored: string, computed: string): boolean {
+export function sameMac(stored: string, computed: string): boolean {
   const a = Buffer.from(stored, "hex");
   const b = Buffer.from(computed, "hex");
   return a.length === 32 && b.length === 32 && timingSafeEqual(a, b);
 }
 
 /** The file's modification time and size as one string (`missing` when there is none, null when it cannot be read), and its size. */
-async function fileVersion(file: string): Promise<{ version: string | null; size: number }> {
+export async function fileVersion(file: string): Promise<{ version: string | null; size: number }> {
   try {
     const { mtimeMs, size } = await stat(file);
     return { version: `${mtimeMs}:${size}`, size };
@@ -618,7 +621,7 @@ async function fileVersion(file: string): Promise<{ version: string | null; size
 }
 
 /** Renames `temp` over `file`, retrying briefly while a reader has the file open (Windows refuses then). */
-async function renameOver(temp: string, file: string): Promise<void> {
+export async function renameOver(temp: string, file: string): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       await rename(temp, file);

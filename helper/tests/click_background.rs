@@ -59,7 +59,7 @@ fn background_clicks_while_the_user_types_use_the_pattern_and_leave_the_user_win
     let cover = wait_for_fixture_besides(&mut helper, &[&window_id, &user_id]);
     place_window(&cover, cover_rect);
     for id in [&window_id, &cover, &user_id] {
-        let activated = helper.request("activate_window", json!({ "window_id": id }));
+        let activated = activate(&mut helper, id);
         assert_eq!(activated["ok"], true, "could not foreground {id}: {activated}");
     }
 
@@ -68,7 +68,8 @@ fn background_clicks_while_the_user_types_use_the_pattern_and_leave_the_user_win
     assert_eq!(unsafe { GetForegroundWindow() }, user, "the user's window is not in front, so the test does not show a target out of front");
     assert_eq!(nearest_visible_above(target), Some(hwnd(&cover)), "the cover is not just above the fixture, so the z-order check proves nothing");
     let user_len_before = edit_length(&title(&mut helper, &user_id));
-    let target_len_before = edit_length(&title(&mut helper, &window_id));
+    let target_before = title(&mut helper, &window_id);
+    let (target_len_before, target_keys_before) = (edit_length(&target_before), key_events(&target_before));
     let cursor_before = cursor();
     let physical = physical_mouse::PhysicalMouse::start();
 
@@ -98,7 +99,7 @@ fn background_clicks_while_the_user_types_use_the_pattern_and_leave_the_user_win
     assert_eq!(unsafe { GetForegroundWindow() }, user, "the foreground did not end with the user's window");
     assert_eq!(nearest_visible_above(target), Some(hwnd(&cover)), "the target was not put back below the window that was above it");
     assert_eq!(cursor(), cursor_before, "a background click moved the cursor (physical mouse input meanwhile: {})", physical.seen());
-    let shown = assert_typed_keys_kept(&mut helper, (&user_id, user_len_before), (&window_id, target_len_before), typed, refused);
+    let shown = assert_typed_keys_kept(&mut helper, (&user_id, user_len_before), (&window_id, target_len_before, target_keys_before), typed, refused);
     assert!(shown.contains("click:left"), "the button was not pressed: {shown}");
     let after = read_tree(&mut helper, &window_id);
     assert!(has(find(&after, |element| element["name"] == "Remember me"), "states", "on"), "the check box did not change");
@@ -132,7 +133,7 @@ fn background_clicks_whose_restore_is_first_refused_lose_no_typed_keys() {
     let cover = wait_for_fixture_besides(&mut helper, &[&window_id, &user_id]);
     place_window(&cover, (left + width - 320, 300, 320, 200));
     for id in [&window_id, &cover, &user_id] {
-        let activated = helper.request("activate_window", json!({ "window_id": id }));
+        let activated = activate(&mut helper, id);
         assert_eq!(activated["ok"], true, "could not foreground {id}: {activated}");
     }
     let target = hwnd(&window_id);
@@ -143,7 +144,8 @@ fn background_clicks_whose_restore_is_first_refused_lose_no_typed_keys() {
     assert_eq!(refusing["ok"], true, "{refusing}");
     let refused_before = refusing["result"]["refused_restores"].as_u64().expect("refused_restores") as usize;
     let user_len_before = edit_length(&title(&mut helper, &user_id));
-    let target_len_before = edit_length(&title(&mut helper, &window_id));
+    let target_before = title(&mut helper, &window_id);
+    let (target_len_before, target_keys_before) = (edit_length(&target_before), key_events(&target_before));
 
     let button = index_of(&tree, |element| element["role"] == "button" && element["name"] == "Click me");
     let check = index_of(&tree, |element| element["name"] == "Remember me");
@@ -157,7 +159,7 @@ fn background_clicks_whose_restore_is_first_refused_lose_no_typed_keys() {
     assert!(typed >= 20, "only {typed} keys were typed, so the typing did not span the clicks");
     let refused = refused_restores(&mut helper) - refused_before;
     assert!(refused > 0, "no restore had its first call refused, so the test shows nothing about it");
-    assert_typed_keys_kept(&mut helper, (&user_id, user_len_before), (&window_id, target_len_before), typed, refused);
+    assert_typed_keys_kept(&mut helper, (&user_id, user_len_before), (&window_id, target_len_before, target_keys_before), typed, refused);
     for answer in [&pressed, &ticked] {
         assert_eq!(answer["ok"], true, "{answer}");
         assert!(answer["result"].get("restore_failed").is_none(), "{answer}");
@@ -191,7 +193,7 @@ fn a_background_click_on_a_covered_window_expands_by_state_and_prefers_select_to
     let _cover_process = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).spawn().expect("cover"));
     let cover = wait_for_fixture_besides(&mut helper, &[&window_id]);
     place_window(&cover, cover_rect);
-    let activated = helper.request("activate_window", json!({ "window_id": cover }));
+    let activated = activate(&mut helper, &cover);
     assert_eq!(activated["ok"], true, "could not foreground the cover: {activated}");
 
     let target = hwnd(&window_id);
@@ -262,7 +264,7 @@ fn clicks_that_need_the_pointer_or_have_no_pattern_are_background_unavailable_an
     let tree = read_tree(&mut helper, &window_id);
     let _user_process = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).spawn().expect("user window"));
     let user_id = wait_for_new_fixture(&mut helper, &window_id);
-    let activated = helper.request("activate_window", json!({ "window_id": user_id }));
+    let activated = activate(&mut helper, &user_id);
     assert_eq!(activated["ok"], true, "could not foreground the user's window: {activated}");
     let foreground = unsafe { GetForegroundWindow() };
     assert_eq!(foreground, hwnd(&user_id), "the user's window is not in front");
@@ -352,7 +354,7 @@ fn a_foreground_click_by_element_still_uses_the_real_mouse() {
     let mut helper = Helper::spawn();
     let window_id = wait_for_window(&mut helper, "CUMCP_FIXTURE");
     let tree = read_tree(&mut helper, &window_id);
-    let activated = helper.request("activate_window", json!({ "window_id": window_id }));
+    let activated = activate(&mut helper, &window_id);
     assert_eq!(activated["ok"], true, "{activated}");
 
     let check = index_of(&tree, |element| element["name"] == "Remember me");
@@ -365,6 +367,43 @@ fn a_foreground_click_by_element_still_uses_the_real_mouse() {
     assert_eq!(unsafe { GetAncestor(WindowFromPoint(now), GA_ROOT) }, hwnd(&window_id), "the cursor is not over the target after a foreground click");
     assert_eq!(unsafe { GetForegroundWindow() }, hwnd(&window_id), "the foreground click left the target out of front");
     assert!(has(find(&read_tree(&mut helper, &window_id), |element| element["name"] == "Remember me"), "states", "on"), "the foreground click did not tick the check box");
+}
+
+/// Brings `window_id` to the foreground for a test's setup. Ticket 158: a fixture just started (a
+/// debug build) can keep its thread busy past the helper's one-second limit on being raised, and the
+/// helper then answers `input_failed` and sends nothing (2 of 80 runs); the setup asks again, at
+/// most 3 times, rather than failing a test that has not begun. Ticket 166: when all 3 fail, the
+/// answer gets `setup_foreground`, the window that held the foreground after each try, so a setup
+/// failure names what kept the fixture out of front (on 2026-11-17 a Windows Security credential
+/// dialog did it every time; 40 runs without one never failed).
+fn activate(helper: &mut Helper, window_id: &str) -> Value {
+    let mut activated = Value::Null;
+    let mut fronts = Vec::new();
+    for _ in 0..3 {
+        activated = helper.request("activate_window", json!({ "window_id": window_id }));
+        if activated["error"]["code"] != "input_failed" {
+            return activated;
+        }
+        fronts.push(foreground_description());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    activated["setup_foreground"] = json!(fronts);
+    activated
+}
+
+/// The foreground window's handle, process id, class and title, for a setup failure (`activate`).
+fn foreground_description() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, GetWindowThreadProcessId};
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let mut class = [0u16; 256];
+        let class_len = GetClassNameW(window, &mut class) as usize;
+        let mut text = [0u16; 256];
+        let text_len = GetWindowTextW(window, &mut text) as usize;
+        format!("{:?} pid {pid} class {:?} title {:?}", window.0, String::from_utf16_lossy(&class[..class_len]), String::from_utf16_lossy(&text[..text_len]))
+    }
 }
 
 fn click(helper: &mut Helper, window_id: &str, tree: &Value, index: u64, extra: Value) -> Value {
@@ -410,10 +449,11 @@ fn refused_restores(helper: &mut Helper) -> usize {
 
 /// Ticket 150: of `typed` keys, the user's edit (`user`: window id, length before) got them all but
 /// at most one per refused restore (`refused`), the key typed while the target held the foreground,
-/// and the target's edit (`target`, likewise) got no more than that. Answers the target's title.
-fn assert_typed_keys_kept(helper: &mut Helper, user: (&str, usize), target: (&str, usize), typed: usize, refused: usize) -> String {
+/// and the target's edit (`target`, likewise, plus its key events before) got no more than that.
+/// Answers the target's title.
+fn assert_typed_keys_kept(helper: &mut Helper, user: (&str, usize), target: (&str, usize, usize), typed: usize, refused: usize) -> String {
     let (user_id, user_len_before) = user;
-    let (target_id, target_len_before) = target;
+    let (target_id, target_len_before, target_keys_before) = target;
     // Ticket 156: the user's window is a debug fixture that, while background clicks run, can take
     // longer per key than the Typist's pace, so keys typed near the end may still sit in its queue
     // when typing stops (none is lost); its thread can also stall for seconds before taking the
@@ -444,9 +484,18 @@ fn assert_typed_keys_kept(helper: &mut Helper, user: (&str, usize), target: (&st
     );
     assert!(in_target <= refused, "{in_target} typed keys landed in the target, more than the {refused} restores refused first: {shown}");
     if refused == 0 {
-        assert!(!shown.contains("key:") && !shown.contains("char:"), "keys reached the fixture: {shown}");
+        assert!(key_events(&shown) <= target_keys_before, "keys reached the fixture: {shown} ({target_keys_before} key events before the clicks)");
     }
     shown
+}
+
+/// Key and character events in a fixture title's `ev=` list (`key:`, `syskey:`, `char:`, `syschar:`).
+/// Ticket 158: the list keeps the fixture's last 8 events from its start, so it can already hold the
+/// ALT tap of a setup `activate_window` that brought the fixture forward (seen 2 of 20 runs); the
+/// clicks are judged by what they added to that.
+fn key_events(title: &str) -> usize {
+    let events = title.split(" | ").find_map(|part| part.strip_prefix("ev=")).unwrap_or("");
+    events.split(',').filter(|event| event.contains("key:") || event.contains("char:")).count()
 }
 
 /// Types `k` with SendInput every 15 ms on a thread of its own, into whatever window holds the

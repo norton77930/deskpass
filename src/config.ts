@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const SERVER_NAME = "deskpass";
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.3.0";
 /**
  * Version 2 (ticket 59) adds `get_ui_tree`; version 3 (ticket 62) adds `click` on an `element`; version 4 (ticket 64) adds
  * `set_value`; version 5 (ticket 65) adds `element_action`; version 6 (tickets 77, 78) adds `paste_text` and
@@ -14,18 +14,22 @@ export const SERVER_VERSION = "0.2.0";
  * `original_name`, without which a signed file is known by its path; version 11 (reference-gaps G1) adds `ask_user`'s
  * kind `system_key`; version 12 (reference-gaps G2) adds `find_in_ui_tree`; version 13 (reference-gaps G3) adds
  * `get_ui_tree`'s `max_depth` and `interactive_only`; version 14 (reference-gaps G3) adds `get_ui_tree`'s
- * `root_element_index` and `tree_id`; version 15 (reference-gaps G4) adds `read_text`; version 16 adds its `offset`; version 17 (reference-gaps G5) adds `scroll`'s `delivery_mode`.
+ * `root_element_index` and `tree_id`; version 15 (reference-gaps G4) adds `read_text`; version 16 adds its `offset`; version 17 (reference-gaps G5) adds `scroll`'s `delivery_mode`;
+ * version 18 adds `grant_mac`'s kinds `unlock` and `unlock_file` (terminal-unlock ticket 01) and `confirm_change`'s kind
+ * `unlock` with its `message` (terminal-unlock ticket 03); version 19 adds `process_ancestors` (terminal-unlock ticket 05);
+ * version 20 adds `unlock_floor` and signs `grant_mac`'s kinds `unlock` and `unlock_file` with their kind (terminal-unlock review fixes).
  */
-export const PROTOCOL_VERSION = "17";
+export const PROTOCOL_VERSION = "20";
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 /**
  * The wait for the actions that can be delivered in the background (`click`, `scroll`, `element_action`,
- * `set_value`). Before it acts the helper checks that the target answers (up to 1 s) and waits for
- * the user to be idle (up to 3 s, `WAIT_CAP` in helper/src/idle.rs); a click at a point then has
- * up to 6 s to find the element and act on it (`ACTION_BUDGET` and `TREE_BUDGET` in
- * helper/src/uia.rs), and the foreground watch ends up to 1.5 s after the action (`WATCH_AFTER_ACTION`
- * and `RESTACK_GRACE` in helper/src/restore.rs): about 11.5 s at worst. Timing out kills the helper,
+ * `set_value`). Before it acts the helper checks that the target answers (up to 1 s), may wait for
+ * a nudge child (up to 1 s, `CHILD_WAIT` in helper/src/nudge.rs) and waits for the user to be idle
+ * (up to 3 s, `WAIT_CAP` in helper/src/idle.rs); a click at a point then has up to 6 s to find the
+ * element and act on it (`ACTION_BUDGET` and `TREE_BUDGET` in helper/src/uia.rs), and the
+ * foreground watch ends up to 1.5 s after the action (`WATCH_AFTER_ACTION` and `RESTACK_GRACE` in
+ * helper/src/restore.rs): about 12.5 s at worst. Timing out kills the helper,
  * and with it the watch that gives the foreground back, so this stays clear of that.
  */
 export const BACKGROUND_ACTION_TIMEOUT_MS = 15_000;

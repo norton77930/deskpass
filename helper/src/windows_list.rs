@@ -186,11 +186,27 @@ pub fn process_info(params: &serde_json::Value) -> Result<serde_json::Value, (St
         if let Err(error) = timed {
             return Ok(serde_json::json!({ "alive": true, "started_ms": null, "reason": format!("its start time could not be read: {error}") }));
         }
-        // FILETIME counts 100 ns intervals since 1601-01-01, 11644473600 s before the Unix epoch.
-        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        let started_ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
-        Ok(serde_json::json!({ "alive": true, "started_ms": started_ms }))
+        Ok(serde_json::json!({ "alive": true, "started_ms": unix_ms(created) }))
     }
+}
+
+/// Terminal-unlock ticket 05: when process `pid` started, in Unix milliseconds as `process_info`
+/// reports it; None when it cannot be opened or timed.
+pub(crate) fn process_started_ms(pid: u32) -> Option<i64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        timed.ok()?;
+        Some(unix_ms(created))
+    }
+}
+
+/// FILETIME counts 100 ns intervals since 1601-01-01, 11644473600 s before the Unix epoch.
+fn unix_ms(time: FILETIME) -> i64 {
+    let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ticks / 10_000) as i64 - 11_644_473_600_000
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {

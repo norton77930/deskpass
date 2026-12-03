@@ -19,6 +19,25 @@ const CONFIRM_CHANGE_MAX_MS = 120_000;
  */
 const LIST_START_MENU_APPS_TIMEOUT_MS = 60_000;
 
+/**
+ * How long the server waits for the helper's answer to `method` before it gives up and restarts the
+ * helper. Action-id ticket 03 also reads it for how long a resend waits for its first call.
+ */
+export function requestTimeoutMs(method: string, params: Record<string, unknown> = {}): number {
+  if (method === "launch_app") return LAUNCH_APP_TIMEOUT_MS;
+  // Ticket 115: the confirm window waits up to its `timeout_ms` for the user, then closes itself.
+  if (method === "confirm_change") {
+    const asked = typeof params.timeout_ms === "number" && Number.isFinite(params.timeout_ms) ? params.timeout_ms : CONFIRM_CHANGE_MAX_MS;
+    return Math.min(Math.max(asked, 0), CONFIRM_CHANGE_MAX_MS) + CONFIRM_CHANGE_MARGIN_MS;
+  }
+  if (method === "type_text") return TYPE_TEXT_TIMEOUT_MS;
+  if (method === "paste_text") return PASTE_TEXT_TIMEOUT_MS;
+  if (method === "ask_user") return ASK_USER_TIMEOUT_MS;
+  if (method === "list_start_menu_apps") return LIST_START_MENU_APPS_TIMEOUT_MS;
+  if (BACKGROUND_ACTION_METHODS.has(method)) return BACKGROUND_ACTION_TIMEOUT_MS;
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
+
 export const INTERRUPTED_MESSAGE =
   "The user pressed Esc and stopped Deskpass. Do not call these tools again. End this turn and tell the user.";
 
@@ -167,21 +186,6 @@ export class HelperClient {
       if (child.exitCode !== null || child.signalCode !== null) resolve();
       else child.once("exit", () => resolve());
     });
-  }
-
-  private timeoutFor(method: string, params: Record<string, unknown>): number {
-    if (method === "launch_app") return LAUNCH_APP_TIMEOUT_MS;
-    // Ticket 115: the confirm window waits up to its `timeout_ms` for the user, then closes itself.
-    if (method === "confirm_change") {
-      const asked = typeof params.timeout_ms === "number" && Number.isFinite(params.timeout_ms) ? params.timeout_ms : CONFIRM_CHANGE_MAX_MS;
-      return Math.min(Math.max(asked, 0), CONFIRM_CHANGE_MAX_MS) + CONFIRM_CHANGE_MARGIN_MS;
-    }
-    if (method === "type_text") return TYPE_TEXT_TIMEOUT_MS;
-    if (method === "paste_text") return PASTE_TEXT_TIMEOUT_MS;
-    if (method === "ask_user") return ASK_USER_TIMEOUT_MS;
-    if (method === "list_start_menu_apps") return LIST_START_MENU_APPS_TIMEOUT_MS;
-    if (BACKGROUND_ACTION_METHODS.has(method)) return BACKGROUND_ACTION_TIMEOUT_MS;
-    return DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
   private async ensureStarted(): Promise<void> {
@@ -408,7 +412,7 @@ export class HelperClient {
       return Promise.reject(new ToolFailure("helper_crashed", "Helper is not running."));
     }
     const id = this.nextId++;
-    const timeoutMs = this.timeoutFor(method, params);
+    const timeoutMs = requestTimeoutMs(method, params);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.has(id)) return;

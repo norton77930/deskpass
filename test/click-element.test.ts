@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 62: computer_click with element_index (seam A, the server with a scripted helper).
 
@@ -250,7 +250,7 @@ async function clickAnswered(answer: FakeHandler): Promise<string> {
   });
   try {
     await readTree(harness);
-    return textContent(await click(harness, { element_index: 1, delivery_mode: "foreground" }));
+    return unlabelledText(await click(harness, { element_index: 1, delivery_mode: "foreground" }));
   } finally {
     await harness.close();
   }
@@ -335,7 +335,7 @@ async function clickOnce(extra: Record<string, unknown>, answer: FakeHandler = {
     await readTree(harness);
     const result = (await click(harness, { element_index: 2, ...extra })) as ToolResult;
     await harness.finish();
-    return { result, text: textContent(result), sent: await logged(harness, "click"), order: await methods(harness), calls: await toolCalls(harness) };
+    return { result, text: unlabelledText(result), sent: await logged(harness, "click"), order: await methods(harness), calls: await toolCalls(harness) };
   } finally {
     await harness.close();
   }
@@ -396,7 +396,7 @@ test("ticket 140: a right click, a double click and held modifiers are backgroun
     assert.equal(result.isError, true);
     assert.equal(code(result), "background_unavailable", `${JSON.stringify(extra)}: ${text}`);
     assert.ok(text.includes(RETRY), text);
-    assert.deepEqual(result.structuredContent, { reason: "needs_pointer", recommended: "foreground" });
+    assert.deepEqual(result.structuredContent, { reason: "needs_pointer", recommended: "foreground", sent: false, outcome: "not_performed" });
     assert.equal(sent.length, 0);
     for (const method of ["overlay_show", "activate_window", "click"]) assert.ok(!order.includes(method), `${method}: ${order.join(", ")}`);
     assert.equal(calls[0]?.result, "background_unavailable");
@@ -417,14 +417,14 @@ test("ticket 140: the helper's no_click_pattern reaches the model with its messa
   const message = `The element supports none of Invoke, Toggle, SelectionItem or ExpandCollapse, so a click on it cannot be delivered in the background; nothing was sent. ${RETRY}.`;
   const { result, text, calls } = await clickOnce({}, { error: { code: "background_unavailable", message, data: { reason: "no_click_pattern", recommended: "foreground", input_sent: false } } });
   assert.equal(text, `background_unavailable\n${message}`);
-  assert.deepEqual(result.structuredContent, { reason: "no_click_pattern", recommended: "foreground" });
+  assert.deepEqual(result.structuredContent, { reason: "no_click_pattern", recommended: "foreground", sent: false, outcome: "not_performed" });
   assert.equal(calls[0]?.reason, "no_click_pattern");
 });
 
 test("ticket 140: a minimized window in background delivery is background_unavailable (minimized): no overlay, activation or input", async () => {
   const { result, text, order, sent } = await clickOnce({}, undefined, { ...demo, minimized: true });
   assert.equal(code(result), "background_unavailable", text);
-  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground" });
+  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground", sent: false, outcome: "not_performed" });
   assert.equal(sent.length, 0);
   for (const method of ["overlay_show", "activate_window"]) assert.ok(!order.includes(method), order.join(", "));
   const foreground = await clickOnce({ delivery_mode: "foreground" }, { result: {} }, { ...demo, minimized: true });

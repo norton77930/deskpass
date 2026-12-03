@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { connectServer, textContent, type Harness } from "./harness.ts";
+import { connectServer, textContent, unlabelledText, type Harness } from "./harness.ts";
 
 // Ticket 34: a UWP app's window belongs to ApplicationFrameHost.exe; the helper describes it by the
 // app inside it (the process of its Windows.UI.Core.CoreWindow child), or marks it app_unresolved.
@@ -121,7 +121,7 @@ test("the helper's app_unresolved refusal of get_window reaches the model withou
   try {
     const result = await harness.client.callTool({ name: "computer_type_text", arguments: { window_id: "7", text: "7*8" } });
     assert.equal(result.isError, true);
-    assert.equal(textContent(result), `app_unresolved\n${message}`);
+    assert.equal(unlabelledText(result), `app_unresolved\n${message}`);
     assert.equal(harness.elicitations.length, 0);
     assert.equal((await methods(harness)).includes("type_text"), false);
   } finally {

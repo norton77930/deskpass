@@ -56,7 +56,7 @@ export const SETTINGS_TEXT = {
     noMatch: "沒有符合的 App。",
     columns: { app: "App", tier: "風險等級", alwaysAllow: "永遠允許", lastUsed: "AI 上次操作" },
     tiers: { normal: "一般", high: "高風險", blocked: "封鎖" },
-    sources: { default: "預設", builtIn: "內建", user: "你設定" },
+    sources: { default: "預設", builtIn: "內建", user: "你設定", unlocked: "你解除封鎖" },
     alwaysAllow: { yes: "是", no: "否", na: "不適用" },
     neverUsed: "沒有紀錄",
     empty: "AI 還沒有操作過任何 App。",
@@ -100,6 +100,30 @@ export const SETTINGS_TEXT = {
       restoreIdleHint: "清掉和內建相同（或較鬆）的設定，等級不變：要在跳出的確認視窗按允許",
       noRaise: "沒有你設定的等級",
       confirming: "請在確認視窗按允許",
+    },
+    /**
+     * Terminal-unlock ticket 03: an app the user can unlock (version B of ticket 02's mockup): the
+     * list's tag, the selected app's risk card in its three states, and the page banner while one is
+     * unlocked. `confirmingText` is filled with the confirm window's seconds by the page.
+     */
+    unlock: {
+      tagAvailable: "可解除",
+      tagUnlocked: "已解除",
+      banner: "{name} 已由你解除封鎖（高風險）。AI 每次操作前都會問你。",
+      bannerLabel: "解除封鎖的提醒",
+      unlock: "解除封鎖…",
+      unlockHint: "要在跳出的確認視窗按允許才會生效",
+      confirmingHint: "請在確認視窗按允許",
+      relock: "重新封鎖",
+      relockHint: "立刻生效，不用確認",
+      availableTitle: "這個 App 可以由你解除封鎖",
+      availableText: "解除後它是高風險，AI 每次操作前都會問你。只要你允許：",
+      risks: ["AI 能在終端機裡執行任何程式", "AI 能替終端機裡的 Claude Code 等程式按下權限詢問", "沒有 shell 工具的 AI client 也會因此能執行指令", "終端機輸出裡的文字可能誘導 AI"],
+      confirmingTitle: "等你在確認視窗回答",
+      confirmingText: "Deskpass 跳出了確認視窗。按允許之前，什麼都不會改變；{seconds} 秒沒有回答就算取消。",
+      unlockedTitle: "你在 {time} 解除了封鎖",
+      unlockedText: "AI 每次操作前都會問你，沒有永遠允許。測完或錄完請按重新封鎖，AI 的下一個操作起就會被擋。",
+      alwaysAllowLine: "永遠允許：不提供，每次都會問你",
     },
   },
   /**
@@ -249,7 +273,13 @@ export const SETTINGS_TEXT = {
       tierRaised: "{where}把{app}設為{tier}{removed}",
       tierRaiseRemoved: "{where}把{app}恢復預設",
       grantRevoked: "{where}取消{app}的永遠允許",
+      /** Terminal-unlock ticket 03: an unlock the confirm window allowed, a relock, and a confirm that unlocked nothing. */
+      tierUnlocked: "{where}解除{app}的封鎖，改為高風險",
+      tierRelocked: "{where}重新封鎖{app}",
+      unlockConfirm: "{where}要求解除{app}的封鎖",
     },
+    /** Terminal-unlock ticket 03: what came of the unlock's confirm window, as the tag of its row. */
+    unlockResults: { allowed: "你允許", cancelled: "你取消", timeout: "逾時未回答", changed: "狀態已改變，未解除", failed: "確認視窗無法開啟" } as Record<string, string>,
     /** The retention line: how many days the records are kept and that they stay only on this computer. */
     retention: "紀錄保留 {days} 天(合計超過 {mb} MB 時先刪最舊的),只存在你的電腦上",
   },
@@ -290,6 +320,29 @@ export const SETTINGS_TEXT = {
       /** Ticket 124: a newer confirm (another tab's) replaced this one; the page shows the App list as it is now. */
       superseded: "這個確認已經被另一個確認取代，頁面顯示的是目前的狀態。",
     },
+    /**
+     * Terminal-unlock ticket 03: Unlock, through the native confirm window, and Lock again. `window` is
+     * the whole text of the confirm window (window X of ticket 02), `{from}` and `{to}` the tier names.
+     */
+    unlock: {
+      window:
+        "設定網頁要求解除封鎖「{name}」\r\n\r\n解除後它從「{from}」變成「{to}」。AI 每次操作前仍會先問你，但只要你允許：\r\n• AI 能在終端機裡執行任何程式。\r\n• AI 能替終端機裡的 Claude Code 等程式按下權限詢問。\r\n• 沒有 shell 工具的 AI client 也會因此能執行指令。\r\n• 終端機輸出裡的文字可能誘導 AI 做你沒要求的事。\r\n\r\n隨時可以在設定網頁按「重新封鎖」收回。如果你沒有在設定網頁按「解除封鎖」，請按「取消」。{seconds} 秒內沒有回答算取消。",
+      unnamed: "這個 App",
+      pending: "請在確認視窗按允許。按允許之前，什麼都不會改變。",
+      busy: "已經有一個確認視窗開著。請先在那個視窗按允許或取消，再試一次。",
+      notUnlockable: "這個 App 不能解除封鎖，只有標示「可解除」的 App 可以。",
+      alreadyUnlocked: "{name} 已經解除封鎖了。",
+      allowed: "已解除 {name} 的封鎖：它現在是高風險，AI 每次操作前都會問你。",
+      cancelled: "已取消，沒有任何改變：{name} 仍然是封鎖。",
+      timeout: "逾時，沒有任何改變：{name} 仍然是封鎖。確認視窗沒有人回答，已自動關閉。",
+      changed: "{name} 的狀態在確認視窗開著時變了，沒有任何改變。請看一下它現在的狀態再決定。",
+      failed: "確認視窗沒辦法開啟，沒有任何改變。請稍後再試。",
+      unavailable: "現在無法寫入解除紀錄（unlocks.json），沒有做任何變更。請稍後再試。",
+      relocked: "已重新封鎖 {name}：AI 的下一個操作起就會被擋下。",
+      notUnlocked: "{name} 沒有解除封鎖，不需要重新封鎖。",
+      /** Terminal-unlock review fix: a newer confirm replaced this unlock confirm (as `restore.superseded`). */
+      superseded: "這個解除封鎖的確認已經被另一個確認取代，頁面顯示的是目前的狀態。",
+    },
   },
   publisher: {
     signed: "{name} · 已簽章",
@@ -304,6 +357,9 @@ export const SETTINGS_TEXT = {
     alwaysAllowed: "一般 App。你在詢問視窗按過「永遠允許」，所以不再詢問。",
     normal: "一般 App，預設每次詢問。",
     unsigned: "一般 App，預設每次詢問。它沒有可驗證的簽章，所以不能永遠允許。",
+    /** Terminal-unlock ticket 03: an app the user can unlock, still blocked; and one the user unlocked (`{time}` local). */
+    unlockable: "終端機：AI 能在裡面執行任何程式，所以內建為封鎖。這是唯一可以由你解除封鎖的 App，用來測試終端機裡的 agent 或錄製示範。",
+    unlocked: "你在 {time} 於設定網頁解除了內建封鎖。AI 每次操作前都會跳 Deskpass 的對話框問你。測完或錄完記得重新封鎖。",
   },
   grants: {
     void: "授權檔（grants.json）沒有通過驗證（{reason}），這一頁不照它顯示：裡面的永遠允許都不算數。正在執行的 AI 工作階段會沿用它最後驗證過的調高。要重新開始，請先關閉使用 Deskpass 的程式，再手動刪除 grants.json。",
@@ -379,7 +435,7 @@ export const SETTINGS_TEXT_EN: SettingsText = {
     noMatch: "No matching apps.",
     columns: { app: "App", tier: "Risk tier", alwaysAllow: "Always allow", lastUsed: "Last used by the AI" },
     tiers: { normal: "Normal", high: "High risk", blocked: "Blocked" },
-    sources: { default: "Default", builtIn: "Built-in", user: "Set by you" },
+    sources: { default: "Default", builtIn: "Built-in", user: "Set by you", unlocked: "Unlocked by you" },
     alwaysAllow: { yes: "Yes", no: "No", na: "Not applicable" },
     neverUsed: "No record",
     empty: "The AI has not used any app yet.",
@@ -419,6 +475,30 @@ export const SETTINGS_TEXT_EN: SettingsText = {
       restoreIdleHint: "Clears a setting equal to (or looser than) the built-in one; the tier stays the same. Choose Allow in the confirmation window that opens",
       noRaise: "No tier set by you",
       confirming: "Choose Allow in the confirmation window",
+    },
+    unlock: {
+      tagAvailable: "Can be unlocked",
+      tagUnlocked: "Unlocked",
+      banner: "{name} is unlocked by you (high risk). The AI asks you before each operation.",
+      bannerLabel: "Unlock reminder",
+      unlock: "Unlock...",
+      unlockHint: "Takes effect only after you choose Allow in the confirmation window that opens",
+      confirmingHint: "Choose Allow in the confirmation window",
+      relock: "Lock again",
+      relockHint: "Takes effect at once, with no confirmation",
+      availableTitle: "You can unlock this app",
+      availableText: "Once unlocked it is high risk, and the AI asks you before each operation. Once you allow it:",
+      risks: [
+        "The AI can run any program in the terminal",
+        "The AI can answer permission prompts of Claude Code and other programs in the terminal",
+        "An AI client without a shell tool can run commands through it",
+        "Text in the terminal's output may steer the AI",
+      ],
+      confirmingTitle: "Waiting for your answer in the confirmation window",
+      confirmingText: "Deskpass opened a confirmation window. Nothing changes until you choose Allow; no answer within {seconds} seconds counts as cancelling.",
+      unlockedTitle: "You unlocked it on {time}",
+      unlockedText: "The AI asks you before each operation, with no always allow. When you finish testing or recording, choose Lock again: the AI is blocked from its next operation on.",
+      alwaysAllowLine: "Always allow: not offered; you are asked every time",
     },
   },
   log: {
@@ -549,7 +629,11 @@ export const SETTINGS_TEXT_EN: SettingsText = {
       tierRaised: "{where} set {app} to {tier}{removed}",
       tierRaiseRemoved: "{where} restored {app} to default",
       grantRevoked: "{where} removed the always allow of {app}",
+      tierUnlocked: "{where} unlocked {app}; it is now high risk",
+      tierRelocked: "{where} locked {app} again",
+      unlockConfirm: "{where} asked to unlock {app}",
     },
+    unlockResults: { allowed: "You allowed", cancelled: "You cancelled", timeout: "No answer in time", changed: "State changed; not unlocked", failed: "Confirmation window could not open" },
     retention: "Records are kept for {days} days (the oldest are deleted first when they total more than {mb} MB) and stay only on your computer",
   },
   change: {
@@ -581,6 +665,24 @@ export const SETTINGS_TEXT_EN: SettingsText = {
       failed: "The confirmation window could not be opened; nothing changed. Please try again later.",
       superseded: "This confirmation was replaced by another one; the page shows the current state.",
     },
+    unlock: {
+      window:
+        "The settings page asks to unlock \"{name}\"\r\n\r\nIt goes from \"{from}\" to \"{to}\". The AI still asks you before each operation, but once you allow it:\r\n• The AI can run any program in the terminal.\r\n• The AI can answer permission prompts of Claude Code and other programs in the terminal.\r\n• An AI client without a shell tool can run commands through it.\r\n• Text in the terminal's output may steer the AI into things you did not ask for.\r\n\r\nYou can take it back at any time with \"Lock again\" on the settings page. If you did not press \"Unlock\" on the settings page, choose \"Cancel\". No answer within {seconds} seconds counts as cancelling.",
+      unnamed: "This app",
+      pending: "Choose Allow in the confirmation window. Nothing changes until you do.",
+      busy: "A confirmation window is already open. Choose Allow or Cancel there first, then try again.",
+      notUnlockable: "This app cannot be unlocked; only apps marked \"Can be unlocked\" can.",
+      alreadyUnlocked: "{name} is already unlocked.",
+      allowed: "{name} is unlocked: it is now high risk, and the AI asks you before each operation.",
+      cancelled: "Cancelled; nothing changed: {name} is still blocked.",
+      timeout: "Timed out; nothing changed: {name} is still blocked. Nobody answered the confirmation window, so it was closed.",
+      changed: "The state of {name} changed while the confirmation window was open, so nothing was changed. Check its current state before deciding.",
+      failed: "The confirmation window could not be opened; nothing changed. Please try again later.",
+      unavailable: "The unlock record (unlocks.json) cannot be written now; nothing was changed. Please try again later.",
+      relocked: "{name} is locked again: the AI is blocked from its next operation on.",
+      notUnlocked: "{name} is not unlocked, so there is nothing to lock again.",
+      superseded: "This unlock confirmation was replaced by another one; the page shows the current state.",
+    },
   },
   publisher: {
     signed: "{name} · signed",
@@ -594,6 +696,8 @@ export const SETTINGS_TEXT_EN: SettingsText = {
     alwaysAllowed: "A normal app. You chose \"Always allow\" in the question window, so it is not asked again.",
     normal: "A normal app, asked every time by default.",
     unsigned: "A normal app, asked every time by default. It has no verifiable signature, so it cannot be always allowed.",
+    unlockable: "Terminal: the AI can run any program in it, so it is built in as blocked. It is the one app you can unlock, for testing an agent in the terminal or recording a demonstration.",
+    unlocked: "You unlocked the built-in block on the settings page on {time}. The AI asks you in a Deskpass dialog before each operation. Remember to lock it again when you finish testing or recording.",
   },
   grants: {
     void: "The grants file (grants.json) did not pass verification ({reason}), so this page does not show it: none of its always allows count. AI sessions already running keep the raises they last verified. To start over, close the programs that use Deskpass, then delete grants.json yourself.",

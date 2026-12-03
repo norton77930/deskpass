@@ -33,6 +33,19 @@ test("every required file that is missing is reported", () => {
   assert.match(problems.join("\n"), /VERSION/);
 });
 
+// Rule: every file of the skill folder skills/deskpass/ ships in the zip under the same path.
+const SKILL_FILES = ["skills/deskpass/SKILL.md", "skills/deskpass/references/errors.md"];
+
+test("every file of the skill folder is a required file, and each one missing is reported", async () => {
+  const inRepo = (await listFiles(join(repoRoot(), "skills", "deskpass"))).map((file) => `skills/deskpass/${file}`);
+  assert.deepEqual(inRepo, [...SKILL_FILES].sort());
+  for (const file of inRepo) {
+    assert.ok(REQUIRED_FILES.includes(file), `${file} is not in REQUIRED_FILES`);
+    const problems = checkPackageFiles(REQUIRED_FILES.filter((required) => required !== file));
+    assert.deepEqual(problems, [`missing ${file}`]);
+  }
+});
+
 test("development files are reported", () => {
   const dev = [
     "node_modules/zod/package.json",
@@ -62,6 +75,8 @@ test("stagePackage puts exactly the package's files in the stage", async () => {
     await put(helperDir, ["deskpass-helper.exe", "helper-build.json", "index.js", "index.js.map", "panel.js", "computer-use-helper.exe"]);
     await put(assetsDir, ["install.ps1", "uninstall.ps1", "deskpass-settings.vbs"]);
     await put(dir, ["README.md"]);
+    const skillDir = join(dir, "skills", "deskpass");
+    await put(skillDir, ["SKILL.md", "references/errors.md"]);
     const packageJson = {
       name: "deskpass",
       version: "9.8.7",
@@ -75,6 +90,7 @@ test("stagePackage puts exactly the package's files in the stage", async () => {
     const files = await stagePackage({
       helperDir,
       assetsDir,
+      skillDir,
       readme: join(dir, "README.md"),
       packageJson,
       stageDir,
@@ -89,6 +105,7 @@ test("stagePackage puts exactly the package's files in the stage", async () => {
     assert.deepEqual(files, (await listFiles(stageDir)).sort());
     assert.equal(await readFile(join(stageDir, "dist", "index.js"), "utf8"), "bundled");
     assert.equal(await readFile(join(stageDir, "VERSION"), "utf8"), "9.8.7\n");
+    assert.equal(await readFile(join(stageDir, "skills", "deskpass", "references", "errors.md"), "utf8"), "references/errors.md");
     const runtime = JSON.parse(await readFile(join(stageDir, "package.json"), "utf8"));
     assert.deepEqual(runtime, { name: "deskpass", version: "9.8.7", type: "module", engines: { node: ">=22" } });
   } finally {

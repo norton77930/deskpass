@@ -2,22 +2,26 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { ACTION_SUMMARY_MAX_CHARS, ASK_USER_DIALOG_MS, BATCH_MAX_STEPS, BATCH_TIME_LIMIT_MS, defaultHelperPath, ELICITATION_TIMEOUT_MS, LOCK_IDLE_MS, OVERLAY_IDLE_MS, SERVER_NAME, SERVER_VERSION, WAIT_FOR_DEFAULT_SECONDS, WAIT_FOR_MAX_SECONDS, WAIT_FOR_MIN_SECONDS, WAIT_FOR_POLL_GAP_MS, WAIT_FOR_TEXT_MAX_CHARS } from "./config.ts";
+import { ACTION_ID_PATTERN, ActionIdStore, fingerprintOf, waitForFirst, type ActionIdLimits } from "./action-ids.ts";
+import { ACTION_SUMMARY_MAX_CHARS, ASK_USER_DIALOG_MS, ASK_USER_TIMEOUT_MS, BATCH_MAX_STEPS, BATCH_TIME_LIMIT_MS, defaultHelperPath, ELICITATION_TIMEOUT_MS, LOCK_IDLE_MS, OVERLAY_IDLE_MS, SERVER_NAME, SERVER_VERSION, WAIT_FOR_DEFAULT_SECONDS, WAIT_FOR_MAX_SECONDS, WAIT_FOR_MIN_SECONDS, WAIT_FOR_POLL_GAP_MS, WAIT_FOR_TEXT_MAX_CHARS } from "./config.ts";
 import { ToolFailure } from "./errors.ts";
-import { HelperClient, INTERRUPTED_MESSAGE, type HelperClientOptions } from "./helper-client.ts";
+import { HelperClient, INTERRUPTED_MESSAGE, requestTimeoutMs, type HelperClientOptions } from "./helper-client.ts";
 import { judgeSystemKeys, keyList, normalizedCombination, parseChord, SYSTEM_KEY_ENTRIES } from "./keys.ts";
-import { EventLog, cleanActionSummary, type ApprovalAnswer, type ApprovalChannel, type LoggedApp } from "./log.ts";
+import { EventLog, cleanActionSummary, type ApprovalAnswer, type ApprovalChannel, type ClientHostUnknownEvent, type LoggedApp } from "./log.ts";
 import { IdentityCache, identityKey, priorSignerKey, type AppIdentity } from "./identity.ts";
 import { GrantStore, type GrantView } from "./grants.ts";
+import { UnlockReader, type UnlockView } from "./unlocks.ts";
+import { clientHostFailed, clientHostOf, isHostProcess, type ClientHost } from "./client-host.ts";
 import { AlwaysAllowAnswer, readDialogAnswer, type AlwaysAllowFor, type DialogAnswer } from "./approval-dialog.ts";
 import { resolveAppPath } from "./resolve-app.ts";
 import { SessionLock, defaultLockDir, readProcessInfo, type LockIdentity } from "./lock.ts";
 import { readAllowBackground } from "./settings-file.ts";
 import { NOTHING_REMEMBERED, decide } from "./authorization.ts";
-import { SessionApprovals, appKey, classifyApp, denialMessage, isBlockedTier, mayBeRaised, supportsFormElicitation, unansweredMessage, type Tier, type TierMatch } from "./policy.ts";
+import { SessionApprovals, appKey, classifyApp, clientHostTier, denialMessage, isBlockedTier, isUnlockableKey, mayBeRaised, packageFamilyFromPath, supportsFormElicitation, unansweredMessage, unlockedTier, type Tier, type TierMatch } from "./policy.ts";
 import { imageToWindow, targetSize, windowSpanToImage } from "./scaler.ts";
 import { ScreenshotStore, type ScreenshotView, type StoredScreenshot } from "./screenshots.ts";
-import { done, refuse, renderBatch, renderStep, sentInput, type BatchRun, type Refusal, type StepFailure, type StepResult, type StepSuccess } from "./steps.ts";
+import { done, outcomeOf, refuse, renderBatch, renderReplay, renderStep, sentInput, type BatchRun, type Refusal, type StepFailure, type StepResult, type StepSuccess } from "./steps.ts";
+import { StallTracker, withStallHint } from "./stall.ts";
 import { BACKGROUND_OFF_NOTE, BACKGROUND_UNAVAILABLE, backgroundUnavailable, backgroundUnavailableData, deliveryModeSchema, readDeliveryMode, type BackgroundUnavailableReason, type DeliveryMode } from "./delivery.ts";
 import { cutValue, escapeAppText, flatAppName, formatTree, type TreeLimits, type TreeScale, type UiElement, type UiTree } from "./tree-format.ts";
 import { TreeStore, type TreeView } from "./trees.ts";
@@ -67,6 +71,11 @@ export interface ServerOptions {
   grantsDir?: string;
   /** Open-source ticket 01: the interface language; decided by `uiLanguage` (DESKPASS_LANG, then Windows) when not given. */
   lang?: UiLanguage;
+  /**
+   * Action-id ticket 03: the `action_id` records' time limit, count limit and clock, and `waitMs`, how
+   * long a resend waits for its first call still running (by default that tool's `actionWaitMs`); for tests.
+   */
+  actionIds?: ActionIdLimits & { waitMs?: number };
 }
 
 export interface ComputerUseApp {
@@ -81,6 +90,14 @@ export interface ComputerUseApp {
 }
 
 /**
+ * Action-id ticket 01: what the description of a state-changing tool (and the batch) says about the
+ * `sent` and `outcome` its failure carries in `structuredContent` (`outcomeOf`) and in a line at the end of its text.
+ */
+const OUTCOME_USAGE =
+  " When this fails, a line at the end of the error text (before the stall hint, if there is one) and structuredContent have sent and outcome: not_performed (sent: false, nothing was sent, so the call can be repeated), partial (only part of the input was sent) or unknown (the input was sent and what it did is not known); " +
+  "after partial or unknown, look at the window (a screenshot or the UI tree) before acting again instead of repeating the call.";
+
+/**
  * Ticket 89: the optional parameter of every action tool (and batch step) that says, for the
  * user's log, what the step does. It goes into the log and nowhere else: not into the approval
  * question (elicitation or dialog), not to the helper, and no approval depends on it.
@@ -91,6 +108,25 @@ const ACTION_SUMMARY = {
     "Optional, for the user's log: what this step does and to whom, such as 'Click Save in Notepad'. No reasons, no passwords or typed content. " +
     `At most ${ACTION_SUMMARY_MAX_CHARS} characters (longer is cut); line breaks and control characters are removed. It is not shown in the approval question and does not affect approval.`,
 };
+
+/**
+ * Action-id ticket 03: the optional parameter of every state-changing tool that makes resending it
+ * safe (`runOnce`). A batch step does not take it (`batchStepSchema`, `readBatchStep`); the batch takes one
+ * for the whole batch (ticket 04); the read tools do not list it.
+ */
+const ACTION_ID = {
+  type: "string",
+  pattern: ACTION_ID_PATTERN.source,
+  description:
+    "Optional: an id you choose for this action, 1 to 64 characters of A-Z, a-z, 0-9, _ and -. Use a new action_id for every new action. " +
+    "Reuse one only to resend the very same call when its result never arrived: Deskpass then returns the first call's result, with a first line saying it is a replay (and replayed: true in structuredContent when the result has any), not done again, or waits for that call if it is still running. " +
+    "If it is still running after the wait the result is action_in_progress: the action may still be in progress, so do not redo it under a new action_id. " +
+    "The same action_id with another tool or other parameters is refused with action_id_reused and nothing is sent. " +
+    "Deskpass forgets an action_id after 10 minutes, when it restarts, and at once when the call performed nothing (outcome: not_performed), so then it runs again.",
+};
+
+/** Action-id ticket 03: what a state-changing tool's description says about `action_id`. */
+const ACTION_ID_USAGE = " To resend safely when a result does not arrive, give the call an action_id (see its description).";
 
 const LIST_WINDOWS = {
   name: "computer_list_windows",
@@ -194,10 +230,10 @@ const GET_UI_TREE = {
 const ACTIVATE = {
   name: "computer_activate_window",
   description:
-    "Bring a window to the foreground. Requires approval. If the window has an open dialog, this fails with dialog_open naming the dialog's window_id: target the dialog instead.",
+    "Bring a window to the foreground. Requires approval. If the window has an open dialog, this fails with dialog_open naming the dialog's window_id: target the dialog instead." + OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
-    properties: { window_id: { type: "string" }, action_summary: ACTION_SUMMARY },
+    properties: { window_id: { type: "string" }, action_summary: ACTION_SUMMARY, action_id: ACTION_ID },
     required: ["window_id"],
   },
 };
@@ -240,7 +276,8 @@ const CLICK = {
     "and passes the same foreground, cover and off-screen checks as a click at a point." +
     WIN_MODIFIER_USAGE +
     " The user is asked only in the foreground: in the background a click with modifiers is background_unavailable (needs_pointer) with no question. " +
-    backgroundUsage("needs_pointer, no_click_pattern, no_element_at_point or minimized"),
+    backgroundUsage("needs_pointer, no_click_pattern, no_element_at_point or minimized") +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -260,7 +297,7 @@ const CLICK = {
           "(element_index), or of the deepest element of the window's own UI tree that contains the point (x and y), without bringing the window forward or moving the cursor. " +
           'A right or double click, held modifiers, an element with none of those patterns, or a point with no such element is background_unavailable, and the same call with "foreground" clicks with the real mouse.',
       },
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
     required: ["window_id"],
   },
@@ -274,7 +311,8 @@ const SET_VALUE = {
     "Uses the app's approval. The value is read back afterwards. A password field is refused with password_field: ask the user to type it. " +
     "An element without a value is not_supported: click it and use computer_type_text instead. " +
     "A read-only or disabled field is not_supported as well: it does not take a value. " +
-    backgroundUsage("minimized", false),
+    backgroundUsage("minimized", false) +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -283,7 +321,7 @@ const SET_VALUE = {
       value: { type: "string", description: "The text the field holds afterwards, replacing what it holds now." },
       tree_id: { type: "string", description: "The tree element_index is from. Defaults to the window's latest tree." },
       delivery_mode: deliveryModeSchema("background"),
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
     required: ["window_id", "element_index", "value"],
   },
@@ -305,7 +343,8 @@ const ELEMENT_ACTION = {
     "Uses the app's approval. The element's new state is read back into the result; after invoke and scroll_into_view take a screenshot to see the result. " +
     "An action the element does not have is not_supported and lists the ones it has; a disabled element is not_supported. " +
     "On a password field only focus is done, so the user can type the password; any other action is refused with password_field. " +
-    backgroundUsage("focus_needs_foreground for focus, or minimized"),
+    backgroundUsage("focus_needs_foreground for focus, or minimized") +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -314,7 +353,7 @@ const ELEMENT_ACTION = {
       action: { type: "string", enum: [...ELEMENT_ACTIONS] },
       tree_id: { type: "string", description: "The tree element_index is from. Defaults to the window's latest tree." },
       delivery_mode: deliveryModeSchema("background"),
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
     required: ["window_id", "element_index", "action"],
   },
@@ -342,7 +381,8 @@ const SCROLL = {
     "the result gives the element's scroll position in percent before and after, and take a screenshot to see where it is. " +
     "moved: false in the result means the element scrolls in that direction but was already at the end: that is a success, not a refusal. " +
     "Nothing at the point that scrolls that way is background_unavailable with no_scroll_pattern. " +
-    backgroundUsage("no_scroll_pattern or minimized", false),
+    backgroundUsage("no_scroll_pattern or minimized", false) +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -358,7 +398,7 @@ const SCROLL = {
           'How the scroll reaches the window. Defaults to "background": the scrollable element at the point is scrolled by wheel messages first, then by UI Automation scroll calls if those moved nothing, without bringing the window forward or moving the cursor. ' +
           'A point with nothing that scrolls that way is background_unavailable, and the same call with "foreground" scrolls with the real mouse wheel.',
       },
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
     required: ["window_id", "x", "y", "direction"],
   },
@@ -366,7 +406,7 @@ const SCROLL = {
 
 const DRAG = {
   name: "computer_drag",
-  description: "Drag between two image coordinates." + WIN_MODIFIER_USAGE + FOREGROUND_ONLY_USAGE,
+  description: "Drag between two image coordinates." + WIN_MODIFIER_USAGE + FOREGROUND_ONLY_USAGE + OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -378,7 +418,7 @@ const DRAG = {
       modifiers: { type: "array", items: { type: "string" } },
       screenshot_id: { type: "string" },
       delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE,
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
     required: ["window_id", "from_x", "from_y", "to_x", "to_y"],
   },
@@ -386,7 +426,7 @@ const DRAG = {
 
 const MOVE = {
   name: "computer_move_mouse",
-  description: "Move the pointer to an image coordinate without clicking.",
+  description: "Move the pointer to an image coordinate without clicking." + OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -394,7 +434,7 @@ const MOVE = {
       x: { type: "number" },
       y: { type: "number" },
       screenshot_id: { type: "string" },
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
     required: ["window_id", "x", "y"],
   },
@@ -404,13 +444,16 @@ const LAUNCH = {
   name: "computer_launch_app",
   description:
     "Launch an application by executable path or known app name (app), or by an app_id from computer_list_apps (UWP apps too), and return its new main window if one appears. " +
-    "Pass exactly one of app and app_id. When the app shows only a dialog, the result is that window marked kind: dialog.",
+    "Pass exactly one of app and app_id. When the app shows only a dialog, the result is that window marked kind: dialog. " +
+    "A known app name is one Windows registers under App Paths (notepad, mspaint, winword); many built-in apps such as File Explorer and Settings are not, " +
+    "and a URI such as ms-settings:colors is not an app at all. Either one fails with launch_failed: then call computer_list_apps and launch by its app_id, or pass the full executable path." +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
     properties: {
-      app: { type: "string", description: "Executable path or known name such as notepad." },
+      app: { type: "string", description: "Full executable path, or a name registered under App Paths such as notepad. Not a URI." },
       app_id: { type: "string", description: "An app_id exactly as computer_list_apps gave it." },
-      action_summary: ACTION_SUMMARY,
+      action_summary: ACTION_SUMMARY, action_id: ACTION_ID,
     },
   },
 };
@@ -436,10 +479,11 @@ const TYPE_TEXT = {
     "longer text stops with input_failed saying how many characters were typed, so send the rest in another call. " +
     "If the text closes the window (for example Enter in a dialog), the characters after it are not sent. " +
     "Apps may draw typed text a moment later: if a screenshot right after lacks it, wait about 1 second and take another screenshot before repeating the input." +
-    FOREGROUND_ONLY_USAGE,
+    FOREGROUND_ONLY_USAGE +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
-    properties: { window_id: { type: "string" }, text: { type: "string" }, delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE, action_summary: ACTION_SUMMARY },
+    properties: { window_id: { type: "string" }, text: { type: "string" }, delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE, action_summary: ACTION_SUMMARY, action_id: ACTION_ID },
     required: ["window_id", "text"],
   },
 };
@@ -453,10 +497,11 @@ const PASTE_TEXT = {
     `Paste text into the target window through the clipboard: fast and exact, for long text (up to ${PASTE_TEXT_MAX_CHARS} characters) or text an input method could change; ` +
     "computer_type_text types text key by key. The user's clipboard is saved first and put back after the paste, and the pasted text is kept out of the clipboard history (Win+V) and the cloud clipboard. " +
     "The result says whether the pasted text was read back in the target (read_confirmed) and how the user's clipboard was put back (clipboard_restored)." +
-    FOREGROUND_ONLY_USAGE,
+    FOREGROUND_ONLY_USAGE +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
-    properties: { window_id: { type: "string" }, text: { type: "string" }, delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE, action_summary: ACTION_SUMMARY },
+    properties: { window_id: { type: "string" }, text: { type: "string" }, delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE, action_summary: ACTION_SUMMARY, action_id: ACTION_ID },
     required: ["window_id", "text"],
   },
 };
@@ -468,10 +513,11 @@ const PRESS_KEY = {
     `These combinations act beyond the approved app, so each needs the user's separate consent in a Windows dialog, for that app and that combination, for this session: anything with the Win key (the Win key alone too), ${SYSTEM_KEY_ENTRIES.join(", ")}, and any of those with more keys held (alt+shift+tab counts as alt+tab). ` +
     "An app's approval does not cover them, even when it is always allowed. Without consent the call is refused with approval_declined, approval_refused_earlier or approval_unavailable and no key is sent: report that to the user instead of retrying, and look for another way if there is one. " +
     "Apps may draw the result a moment later: if a screenshot right after lacks it, wait about 1 second and take another screenshot before repeating the input." +
-    FOREGROUND_ONLY_USAGE,
+    FOREGROUND_ONLY_USAGE +
+    OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
     type: "object" as const,
-    properties: { window_id: { type: "string" }, key: { type: "string" }, delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE, action_summary: ACTION_SUMMARY },
+    properties: { window_id: { type: "string" }, key: { type: "string" }, delivery_mode: FOREGROUND_ONLY_DELIVERY_MODE, action_summary: ACTION_SUMMARY, action_id: ACTION_ID },
     required: ["window_id", "key"],
   },
 };
@@ -505,6 +551,7 @@ const READ_TEXT = {
     "scope selection reads the element's text selection; several selected ranges are joined with line breaks and the result says how many; nothing selected is a normal result with empty text, not an error. " +
     "scope document reads the element's whole text through its text pattern, or when it has none through its value; selection never falls back to the value. " +
     "An element that offers neither is not_supported: take a screenshot and read the screen instead. A password field is refused with password_field before anything is read. " +
+    "VS Code's code editor offers its text only while its setting editor.accessibilitySupport is on (its default, auto, stays off for Deskpass): then the editor holds an edit element named after the file, whose text is about 500 lines around the cursor (the setting editor.accessibilityPageSize), and scope selection reads what is selected in it. Otherwise the editor is a text element that offers nothing: read the screen, or ask the user to turn the setting on; do not change the user's settings yourself. " +
     "Text past max_chars is cut there (never inside a character) and the result says more: true. To read the rest, call again with offset set to the characters already read (the result names it) until more is false: the pieces join to the whole text with nothing lost or repeated as long as the text does not change between calls. " +
     "offset counts characters (code points) from the start, default 0; for a selection it counts in the ranges' text joined with line breaks, the line breaks included. An offset past the end is a normal result with empty text and more: false. " +
     "An app that does not answer within 3 seconds gives read_timeout and no partial text. That holds for every piece, and the text is read from its start up to the piece, so a later piece of a very long document can take longer than an earlier one. " +
@@ -609,7 +656,10 @@ function stepParamName(action: string, name: string): string {
   return name === "action" ? action : name;
 }
 
-/** Ticket 76: a batch step's schema, made from the single tool's own: `action` names the tool, the rest are its parameters. */
+/**
+ * Ticket 76: a batch step's schema, made from the single tool's own: `action` names the tool, the rest are its parameters.
+ * Action-id ticket 03: but not `action_id`, which belongs to a whole call, not to a step.
+ */
 function batchStepSchema(tool: { name: string; inputSchema: ToolSchema }) {
   const action = tool.name.slice(TOOL_PREFIX.length);
   const own = (name: string) => stepParamName(action, name);
@@ -617,7 +667,11 @@ function batchStepSchema(tool: { name: string; inputSchema: ToolSchema }) {
     type: "object" as const,
     properties: {
       action: { const: action },
-      ...Object.fromEntries(Object.entries(tool.inputSchema.properties).map(([name, schema]) => [own(name), schema])),
+      ...Object.fromEntries(
+        Object.entries(tool.inputSchema.properties)
+          .filter(([name]) => name !== "action_id")
+          .map(([name, schema]) => [own(name), schema]),
+      ),
     },
     required: ["action", ...(tool.inputSchema.required ?? []).map(own)],
   };
@@ -633,11 +687,22 @@ const BATCH = {
     "A step takes the delivery_mode of its tool with the same default (click, scroll, element_action and set_value background, the others foreground); a step refused with background_unavailable stops the batch like any failed step, so redo that action alone with delivery_mode: \"foreground\" as the tool descriptions say. " +
     "The batch stops at the first step that fails; the result has one line per step, then the images of its screenshot and zoom steps. " +
     "Coordinates and element_index without screenshot_id or tree_id refer to the window's latest screenshot and UI tree taken before the batch, not ones a step of it takes. " +
-    `At most ${BATCH_MAX_STEPS} steps and ${BATCH_TIME_LIMIT_MS / 1000} seconds; launch_app cannot be a step.`,
+    `At most ${BATCH_MAX_STEPS} steps and ${BATCH_TIME_LIMIT_MS / 1000} seconds; launch_app cannot be a step.` +
+    " When the batch fails, the failed step's line has its sent and outcome, as (sent: ..., outcome: ...), and so does structuredContent.steps: not_performed (nothing of that step was sent), partial or unknown (look at the window before acting again)." +
+    " To resend the whole batch safely when its result does not arrive, give it an action_id (see its description); a step takes none.",
   inputSchema: {
     type: "object" as const,
     properties: {
       steps: { type: "array", minItems: 1, maxItems: BATCH_MAX_STEPS, items: { anyOf: BATCH_STEP_TOOLS.map(batchStepSchema) } },
+      action_id: {
+        ...ACTION_ID,
+        description:
+          "Optional: one id you choose for the whole batch, 1 to 64 characters of A-Z, a-z, 0-9, _ and -; a step cannot take its own (invalid_params, nothing is sent). Use a new action_id for every new batch. " +
+          "Reuse one only to resend the very same batch (same steps) when its result never arrived: Deskpass then returns the first batch's whole result, every step's sent and the failed step's outcome, with a first line saying it is a replay (and replayed: true in structuredContent when the result has any) and no step run again, or waits for that batch if it is still running. " +
+          "If it is still running after the wait the result is action_in_progress: the batch may still be in progress, so do not redo it under a new action_id. " +
+          "The same action_id with other steps or another tool is refused with action_id_reused and nothing is sent. " +
+          "Deskpass forgets an action_id after 10 minutes, when it restarts, and at once when the batch failed having sent nothing (refused as a whole, or the failed step is not_performed with no input sent before it), so then it runs again. A batch in which every step succeeded, even one that only read, is kept.",
+      },
     },
     required: ["steps"],
   },
@@ -705,6 +770,19 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
   const log = new EventLog({ dir: options.logDir, now: options.logClock });
   const identities = new IdentityCache();
   const grants = new GrantStore({ dir: grantsDir, record: (event) => log.record(event) });
+  // Terminal-unlock review fix: a read-only view; no MCP tool can write unlocks.json.
+  const unlocks = new UnlockReader({ dir: grantsDir, record: (event) => log.record(event) });
+  let clientHost: Promise<ClientHost> | undefined;
+  // A host that could not be read is logged once per reason (and helper error) in this process, though a failed request is asked again.
+  const clientHostLogged = new Set<string>();
+  const clientHostLog = {
+    async record(event: ClientHostUnknownEvent) {
+      const seen = `${event.reason}:${event.error ?? ""}`;
+      if (clientHostLogged.has(seen)) return;
+      clientHostLogged.add(seen);
+      await log.record(event);
+    },
+  };
   session = {
     stopped: false,
     stopEpoch: 0,
@@ -718,6 +796,21 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
     recordTextRead: (app, scope, chars, more) => log.record({ event: "text_read", app: loggedApp(app), scope, chars, more }),
     identify: (via, appPath, pid) => identities.of(appPath, pid, (params) => via.request("app_identity", params)),
     grants: (via) => grants.current((params) => via.request("grant_mac", params)),
+    unlocks: (via) => unlocks.current({ mac: (params) => via.request("grant_mac", params), floor: (params) => via.request("unlock_floor", params) }),
+    clientHost(via) {
+      // Review fix: only an answer is kept; a request that failed is asked again at the next check.
+      clientHost ??= askClientHost(via, (event) => clientHostLog.record(event)).then(
+        (asked) => {
+          if (!asked.answered) clientHost = undefined;
+          return asked.host;
+        },
+        (error: unknown) => {
+          clientHost = undefined;
+          throw error;
+        },
+      );
+      return clientHost;
+    },
     async grantUsed(via, key) {
       try {
         await grants.markUsed((params) => via.request("grant_mac", params), key);
@@ -877,9 +970,21 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
    * `foreground_restored` or `restore_failed` (from the success's `structuredContent`).
    * Ticket 149: from the same `structuredContent`, how long a background action waited for the
    * user (`waited_for_idle_ms`) and whether that wait reached its cap (`idle_wait_capped`).
+   * Action-id ticket 01: the `outcome` of a failure the call's result labels (`isLabelled`).
+   * Action-id ticket 03: a call with a valid `action_id` has it and `replayed` (`tag`).
    */
-  const logCall = (tool: string, step: number | null, appPath: NotedApp | undefined, params: Record<string, unknown>, result: StepResult | StepFailure | undefined, started: number, delivery?: DeliveryMode) => {
+  const logCall = (
+    tool: string,
+    step: number | null,
+    appPath: NotedApp | undefined,
+    params: Record<string, unknown>,
+    result: StepResult | StepFailure | undefined,
+    started: number,
+    delivery?: DeliveryMode,
+    tag?: ActionTag,
+  ) => {
     const code = result === undefined || result.ok ? "ok" : result.code;
+    const outcome = result !== undefined && !result.ok && (step !== null || isLabelled(tool)) ? outcomeOf(result) : undefined;
     const reason = result !== undefined && !result.ok && result.code === BACKGROUND_UNAVAILABLE ? result.data?.reason : undefined;
     const restore = result !== undefined && result.ok ? result.structuredContent : undefined;
     const waited = restore?.waited_for_idle_ms;
@@ -890,6 +995,8 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
       app: appPath === undefined ? null : loggedApp(appPath),
       action_summary: SUMMARY_TOOLS.has(tool) ? cleanActionSummary(params.action_summary) : null,
       result: code,
+      ...(outcome === undefined ? {} : { outcome }),
+      ...(tag === undefined ? {} : { action_id: tag.action_id, replayed: tag.replayed }),
       ...(delivery === undefined ? {} : { delivery }),
       ...(typeof reason === "string" ? { reason } : {}),
       ...(restore?.foreground_restored === true ? { foreground_restored: true as const } : {}),
@@ -949,10 +1056,13 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
   /**
    * Ticket 76: what ends a batch before step `index` starts: a stop since the batch began (one
    * before it was let continue does not count), or its time limit. A step in progress is never cut
-   * short for either; the stop gate and its own timeouts govern it.
+   * short for either; the stop gate and its own timeouts govern it. Action-id ticket 02: a cancellation
+   * by the client (`ctx.signal`) ends it the same way, before a step starts.
    */
   const betweenSteps = (ctx: StepContext, index: number, total: number, deadline: number): StepFailure | undefined => {
     if (session.stopEpoch !== ctx.epoch) return { ...refuse("interrupted", INTERRUPTED_MESSAGE), sent: false };
+    // Action-id ticket 02: a client that cancelled the batch has the step it was about to start left unrun.
+    if (ctx.signal?.aborted) return { ...refuse(CANCELLED_BEFORE_DISPATCH, CANCELLED_MESSAGE), sent: false };
     if (index > 0 && now() > deadline) {
       return {
         ...refuse("timeout", `The batch ran past its ${BATCH_TIME_LIMIT_MS / 1000}-second limit after ${index} of ${total} steps, so this step and the ones after it were not run and nothing more was sent.`),
@@ -967,9 +1077,9 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
    * the lock is taken and a stopped session asked to continue, once, and the steps run in order on
    * one context (one stop epoch, the screenshots and trees the batch started with).
    */
-  const callBatch = async (params: Record<string, unknown>): Promise<StepFailure | BatchRun> => {
+  const callBatch = async (params: Record<string, unknown>, signal: AbortSignal): Promise<StepFailure | BatchRun> => {
     // Taken before any await, with the stop epoch: what the batch's steps refer to by default.
-    const ctx = stepContext(rawHelper, session, screenshots.asOfNow(), trees.asOfNow());
+    const ctx = stepContext(rawHelper, session, screenshots.asOfNow(), trees.asOfNow(), signal);
     if (platform !== "win32") return { ...refuse("windows_only", "Deskpass supports Windows only."), sent: false };
     const planned = planBatch(params.steps);
     if ("ok" in planned) return { ...planned, sent: false };
@@ -1009,7 +1119,9 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
       ctx.app = undefined;
       ctx.delivery = undefined;
       const started = performance.now();
-      const result = betweenSteps(ctx, index, planned.length, deadline) ?? (await runChecked(step, planned[index], ctx));
+      const reached = betweenSteps(ctx, index, planned.length, deadline) ?? (await runChecked(step, planned[index], ctx));
+      // A cancel after steps already ran: "nothing was sent or changed" holds for this step only.
+      const result = index > 0 && !reached.ok && reached.code === CANCELLED_BEFORE_DISPATCH ? { ...reached, message: batchCancelledMessage(index, planned.length) } : reached;
       run.steps[index] = { action: planned[index].action, result };
       await logCall(`${TOOL_PREFIX}${planned[index].action}`, index + 1, ctx.app, planned[index].params, result, started, ctx.delivery);
       if (!result.ok) break;
@@ -1017,27 +1129,99 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
     return run;
   };
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  /**
+   * Action-id ticket 03: the records of the `action_id`s calls came with, in this process's memory only.
+   * `runOnce` runs a call through them: before any approval, lock or input it looks the id up, and
+   * - with no record, runs the call (`run`), which logs itself with the id; a result that performed
+   *   nothing (`keep` false: outcome not_performed) is not kept, so the same id runs again next time;
+   * - with a record of another call (another tool, other parameters), refuses with action_id_reused;
+   * - with a finished record, replays its result (`renderReplay`) and logs the replay as its own line;
+   * - with a record still running, waits for it at most `waitMs` and replays what it ends with (also a
+   *   result that is not kept), or refuses with action_in_progress when the wait runs out.
+   * A call without `action_id` just runs. Ticket 04 runs a batch through it the same way, with its own `keep`.
+   */
+  const actionIds = new ActionIdStore<Remembered>(options.actionIds);
+  /**
+   * Action-id ticket 05: the stall hint. Every call that ran (or was refused) counts here, once, when it
+   * ends: `stalled` gives a failure's result the hint's sentence from the third failure in a row of the
+   * same call and error. A replay does not pass through it (`runOnce` answers it from the record), and
+   * the record keeps the result without the hint. A failure whose text says to stop, to report to the
+   * user or to resend unchanged (`NO_STALL_HINT_CODES`) gets no hint and leaves the count as it was.
+   */
+  const stall = new StallTracker();
+  const stalled = (name: string, params: Record<string, unknown>, code: string | undefined, rendered: CallResult): CallResult => withStallHint(rendered, stall.note(name, params, code));
+  const runOnce = async (name: string, params: Record<string, unknown>, signal: AbortSignal, started: number, waitMs: number, run: (tag?: ActionTag) => Promise<Ran>): Promise<CallResult> => {
+    const id = params.action_id;
+    if (id === undefined) {
+      const ran = await run();
+      return ran.shown ?? ran.rendered;
+    }
+    const notRun = async (code: string, message: string, tag?: ActionTag): Promise<CallResult> => {
+      const failure: StepFailure = { ...refuse(code, message), sent: false };
+      await logCall(name, null, undefined, params, failure, started, undefined, tag);
+      return stalled(name, params, code, renderStep(failure, true));
+    };
+    // The id itself is never quoted back or logged when it is not valid: it is the model's text.
+    if (typeof id !== "string" || !ACTION_ID_PATTERN.test(id)) return notRun("invalid_params", ACTION_ID_FORMAT_MESSAGE);
+    const tag: ActionTag = { action_id: id, replayed: false };
+    const claim = actionIds.claim(id, fingerprintOf(name, params));
+    if (claim.kind === "reused") return notRun(ACTION_ID_REUSED, actionIdReusedMessage(id), tag);
+    if (claim.kind === "run") {
+      try {
+        const { keep, shown, ...remembered } = await run(tag);
+        claim.settle(remembered, keep);
+        return shown ?? remembered.rendered;
+      } catch (error) {
+        // Never left running: the record goes and a waiter gets the same error.
+        claim.fail(error);
+        throw error;
+      }
+    }
+    let remembered: Remembered;
+    if (claim.kind === "done") remembered = claim.result;
+    else {
+      const waited = await waitForFirst(claim.finished, waitMs, signal);
+      if (waited.kind === "timeout") return notRun(ACTION_IN_PROGRESS, actionInProgressMessage(id, waitMs), tag);
+      if (waited.kind === "cancelled") return notRun(CANCELLED_BEFORE_DISPATCH, WAIT_CANCELLED_MESSAGE, tag);
+      remembered = waited.result;
+    }
+    await logCall(name, null, remembered.app, params, remembered.result, started, remembered.delivery, { action_id: id, replayed: true });
+    return renderReplay(remembered.rendered, id);
+  };
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const name = request.params.name;
     const params = request.params.arguments ?? {};
     const started = performance.now();
     if (name === BATCH.name) {
-      return tracked(async () => {
-        const outcome = await callBatch(params);
+      // Action-id ticket 04: a batch with an action_id runs once under `runOnce`, as a whole; without one it just runs.
+      const runBatch = async (tag?: ActionTag): Promise<Ran> => {
+        const outcome = await callBatch(params, extra.signal);
         const failed = "ok" in outcome ? outcome : outcome.steps.find((step) => step.result?.ok === false)?.result;
-        await logCall(name, null, undefined, params, failed, started);
-        return "ok" in outcome ? renderStep(outcome) : renderBatch(outcome);
-      });
+        await logCall(name, null, undefined, params, failed, started, undefined, tag);
+        const rendered = "ok" in outcome ? renderStep(outcome, true) : renderBatch(outcome);
+        return { rendered, shown: stalled(name, params, failed?.ok === false ? failed.code : undefined, rendered), result: failed, app: undefined, delivery: undefined, keep: batchSent(outcome) };
+      };
+      return tracked(() => runOnce(name, params, extra.signal, started, options.actionIds?.waitMs ?? batchWaitMs(), runBatch));
     }
     const action = name.startsWith(TOOL_PREFIX) ? name.slice(TOOL_PREFIX.length) : "";
     // An unknown name is the model's text, not a tool: it is not logged.
-    if (!STEP_ACTIONS.has(action)) return renderStep({ ...refuse("invalid_params", `Unknown tool: ${name}`), sent: false });
-    return tracked(async () => {
-      const ctx = stepContext(rawHelper, session, screenshots, trees);
+    if (!STEP_ACTIONS.has(action)) return stalled(name, params, "invalid_params", renderStep({ ...refuse("invalid_params", `Unknown tool: ${name}`), sent: false }));
+    const runStepCall = async (tag?: ActionTag): Promise<Ran> => {
+      const ctx = stepContext(rawHelper, session, screenshots, trees, extra.signal);
       const result = await callStepIn(ctx, action, params);
-      await logCall(name, null, ctx.app, params, result, started, ctx.delivery);
-      return renderStep(result);
-    });
+      await logCall(name, null, ctx.app, params, result, started, ctx.delivery, tag);
+      const rendered = renderStep(result, isLabelled(name));
+      return { rendered, shown: stalled(name, params, result.ok ? undefined : result.code, rendered), result, app: ctx.app, delivery: ctx.delivery, keep: result.ok || outcomeOf(result) !== "not_performed" };
+    };
+    // Action-id ticket 03: a read tool takes no action_id; one it is given is ignored, as any parameter it does not have.
+    if (INPUT_METHOD[action] === undefined) {
+      return tracked(async () => {
+        const ran = await runStepCall();
+        return ran.shown ?? ran.rendered;
+      });
+    }
+    return tracked(() => runOnce(name, params, extra.signal, started, options.actionIds?.waitMs ?? actionWaitMs(action), runStepCall));
   });
 
   const dispose = () => {
@@ -1104,6 +1288,16 @@ interface LiveSession {
   identify(helper: HelperPort, appPath: string, pid?: number): Promise<AppIdentity | null>;
   /** Ticket 94: grants.json as of this approval check, read again when it changed and verified through the helper. */
   grants(helper: HelperPort): Promise<GrantView>;
+  /** Terminal-unlock ticket 01: unlocks.json as of this approval check, read again when it changed and verified through the helper. */
+  unlocks(helper: HelperPort): Promise<UnlockView>;
+  /**
+   * Terminal-unlock ticket 05: the Windows Terminal this AI client runs in, asked of the helper
+   * (`process_ancestors` of the server's own pid) and kept once it answered, whatever the answer
+   * came to; review fix: a request that failed is asked again at the next check, and a stop
+   * rejects with `interrupted`. One that could not be read is logged `client_host_unknown`, once
+   * per reason (and helper error) in this process.
+   */
+  clientHost(helper: HelperPort): Promise<ClientHost>;
   /** Ticket 94: notes that the grant of `key` was used (its last_used_at, at most once a minute); never throws. */
   grantUsed(helper: HelperPort, key: string): Promise<void>;
   /** Ticket 95: writes the grant the user gave in the dialog; whether it was written. Never throws. */
@@ -1191,11 +1385,16 @@ interface StepContext {
   delivery: DeliveryMode | undefined;
   /** Reference-gaps G2: for a batch, when its time limit ends (on `StepDeps.now`'s clock); a single tool has none. */
   deadline: number | undefined;
+  /**
+   * Action-id ticket 02: aborted when the client cancels the call (MCP `notifications/cancelled`).
+   * Read only at the checkpoints before input is dispatched (`runStep`, `betweenSteps`).
+   */
+  readonly signal: AbortSignal | undefined;
 }
 
-function stepContext(helper: HelperClient, session: LiveSession, screenshots: ScreenshotView, trees: TreeView): StepContext {
+function stepContext(helper: HelperClient, session: LiveSession, screenshots: ScreenshotView, trees: TreeView, signal?: AbortSignal): StepContext {
   const epoch = session.stopEpoch;
-  return { epoch, helper: gateInput(helper, session, epoch), screenshots, trees, held: false, app: undefined, delivery: undefined, deadline: undefined };
+  return { epoch, helper: gateInput(helper, session, epoch), screenshots, trees, held: false, app: undefined, delivery: undefined, deadline: undefined, signal };
 }
 
 /** Ticket 89: the tools that take `action_summary` (the action tools), by full name. */
@@ -1221,6 +1420,14 @@ function loggedApp(app: NotedApp): LoggedApp {
 
 const STEP_ACTIONS: ReadonlySet<string> = new Set(STEP_TOOLS.map((tool) => tool.name.slice(TOOL_PREFIX.length)));
 
+/**
+ * Action-id ticket 01: whether a failed call of the tool `name` (full name) carries `sent` and
+ * `outcome`: the acting tools and the batch; a read tool's failure does not.
+ */
+function isLabelled(name: string): boolean {
+  return name === BATCH.name || INPUT_METHOD[name.slice(TOOL_PREFIX.length)] !== undefined;
+}
+
 /** The helper request that sends each acting step's input; the other steps only read. */
 const INPUT_METHOD: Partial<Record<string, string>> = {
   launch_app: "launch_app",
@@ -1235,6 +1442,101 @@ const INPUT_METHOD: Partial<Record<string, string>> = {
   drag: "drag",
   move_mouse: "move_mouse",
 };
+
+/**
+ * Action-id ticket 02: the requests that start an acting step's input (its own input request, and the
+ * `activate_window` a foreground step sends first). The first of them is the cancellation checkpoint.
+ */
+const DISPATCH_METHODS: ReadonlySet<string> = new Set(Object.values(INPUT_METHOD).filter((method) => method !== undefined));
+
+const CANCELLED_BEFORE_DISPATCH = "cancelled_before_dispatch";
+const CANCELLED_MESSAGE =
+  "The client cancelled this call before Deskpass sent any input, so nothing was sent or changed. An approval answer the user gave meanwhile was kept. Repeat the call only if it is still wanted.";
+
+/** A batch step the client's cancel left unrun after `ran` of `total` steps had run: those steps acted, so `CANCELLED_MESSAGE` does not hold for the batch. */
+function batchCancelledMessage(ran: number, total: number): string {
+  return `The client cancelled the batch after ${ran} of ${total} steps had run, so this step and the ones after it were not run and nothing more was sent. The results of the steps before it stand.`;
+}
+
+/** Action-id ticket 03: what a `tool_call` line says of a call's `action_id`. */
+type ActionTag = { action_id: string; replayed: boolean };
+
+/** The result a tool call returns to the client (`renderStep`, `renderBatch`, `renderReplay`). */
+type CallResult = {
+  content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
+  isError?: true;
+  structuredContent?: Record<string, unknown>;
+};
+
+/** Action-id ticket 03: what an `action_id` record keeps of a finished call: its result, and for the replay's log line what its own line said. */
+interface Remembered {
+  rendered: CallResult;
+  result: StepResult | StepFailure | undefined;
+  app: NotedApp | undefined;
+  delivery: DeliveryMode | undefined;
+}
+
+/** A call run under an `action_id`, and whether its record is kept (`keep`: it performed something, or may have). */
+type Ran = Remembered & { keep: boolean; shown?: CallResult };
+
+const ACTION_ID_REUSED = "action_id_reused";
+const ACTION_IN_PROGRESS = "action_in_progress";
+const ACTION_ID_FORMAT_MESSAGE = "action_id must be 1 to 64 characters, each a letter A-Z or a-z, a digit, _ or -. Nothing was sent.";
+const WAIT_CANCELLED_MESSAGE =
+  "The client cancelled this call while it waited for the earlier call with the same action_id, so this call sent nothing. The earlier call is not affected by it.";
+
+function actionIdReusedMessage(id: string): string {
+  return (
+    `action_id ${id} was already used for a different call (another tool or other parameters), so this call was not run and nothing was sent. ` +
+    "Use a new action_id for each new action; reuse one only to resend exactly the call whose result did not arrive."
+  );
+}
+
+function actionInProgressMessage(id: string, waitMs: number): string {
+  const seconds = waitMs % 1000 === 0 ? String(waitMs / 1000) : (waitMs / 1000).toFixed(1);
+  return (
+    `The earlier call with action_id ${id} had not finished after this resend waited ${seconds} seconds for it, so this resend was not run and sent nothing. ` +
+    "The action may still be in progress: do not redo it under a new action_id. Resend the same call with the same action_id later to get its result, or take a screenshot to see what happened."
+  );
+}
+
+/**
+ * Action-id ticket 03: how long a resend waits for its first call still running: the longest that call
+ * can take, roughly: the approval question at its longest (the client's answer, then the dialog), then
+ * the helper's timeout of the tool's input request.
+ */
+function actionWaitMs(action: string): number {
+  const method = INPUT_METHOD[action];
+  return ELICITATION_TIMEOUT_MS + ASK_USER_TIMEOUT_MS + (method === undefined ? 0 : requestTimeoutMs(method));
+}
+
+/**
+ * Action-id ticket 04: how long a resend of a batch waits for the first batch still running: the
+ * approval question at its longest (the client's answer, then the dialog), the batch's time limit,
+ * and the longest input request a step in progress at that limit can still be waiting on (a step is
+ * never cut short by the limit). Steps after the first that ask for approval again are not added:
+ * the limit stops the batch between steps, and an approval answers well inside it in practice.
+ */
+function batchWaitMs(): number {
+  const longestStep = Math.max(...BATCH_STEP_TOOLS.map((tool) => INPUT_METHOD[tool.name.slice(TOOL_PREFIX.length)]).filter((method) => method !== undefined).map((method) => requestTimeoutMs(method)));
+  return ELICITATION_TIMEOUT_MS + ASK_USER_TIMEOUT_MS + BATCH_TIME_LIMIT_MS + longestStep;
+}
+
+/**
+ * Action-id ticket 04: whether a finished batch's record is kept: it may have changed something, so a
+ * resend must not run it again. That is so when every step succeeded, when the failed step sent input
+ * (partial or unknown), and when a step before the failed one that acts succeeded (its input was sent).
+ * Only a batch that sent nothing is dropped: refused as a whole, or stopped by a not_performed step
+ * after steps that only read.
+ */
+function batchSent(outcome: StepFailure | BatchRun): boolean {
+  if ("ok" in outcome) return outcomeOf(outcome) !== "not_performed";
+  const results = outcome.steps.map((step) => step.result);
+  const failedAt = results.findIndex((result) => result?.ok === false);
+  if (failedAt === -1) return true;
+  const failed = results[failedAt] as StepFailure;
+  return outcomeOf(failed) !== "not_performed" || outcome.steps.slice(0, failedAt).some((step) => INPUT_METHOD[step.action] !== undefined);
+}
 
 /** What the steps work on: the server's state for the whole session. */
 interface StepDeps {
@@ -1427,6 +1729,9 @@ async function checkStep(deps: StepDeps, action: string, params: Record<string, 
 async function runStep(ctx: StepContext, locked: boolean, inputMethod: string | undefined, body: StepBody): Promise<StepResult> {
   if (locked && !ctx.held) return { ...refuse("internal", "A step that needs the operator lock ran without it."), sent: false };
   let reached = false;
+  // Action-id ticket 02: whether the step's input has begun. The client's cancellation is read once, at the first request
+  // that starts input (after approval and the lock); from then on the step finishes what it sent.
+  let dispatching = false;
   const helper: HelperPort = {
     pid: () => ctx.helper.pid(),
     instance: () => ctx.helper.instance(),
@@ -1438,6 +1743,10 @@ async function runStep(ctx: StepContext, locked: boolean, inputMethod: string | 
       ctx.delivery = mode;
     },
     request(method, params) {
+      if (inputMethod !== undefined && !dispatching && DISPATCH_METHODS.has(method) && !ctx.helper.interrupted()) {
+        if (ctx.signal?.aborted) return Promise.reject(new ToolFailure(CANCELLED_BEFORE_DISPATCH, CANCELLED_MESSAGE));
+        dispatching = true;
+      }
       if (method === inputMethod && !ctx.helper.interrupted()) reached = true;
       return ctx.helper.request(method, params);
     },
@@ -1449,11 +1758,14 @@ async function runStep(ctx: StepContext, locked: boolean, inputMethod: string | 
     const failure = failureOf(error);
     // Ticket 87: whether the helper says the request sent its input before it failed.
     const inputSent = error instanceof ToolFailure && typeof error.data?.input_sent === "boolean" ? error.data.input_sent : undefined;
+    // Action-id ticket 01: and whether it says only part of the input was sent (the outcome `partial`).
+    const partial = error instanceof ToolFailure && error.data?.input_partial === true;
     // A helper that dies mid-paste may leave the pasted text on the clipboard it never got to restore.
     if (reached && inputMethod === "paste_text" && (failure.code === "helper_timeout" || failure.code === "helper_crashed")) {
       failure.message += " The user's clipboard may still hold the pasted text; tell the user, who may want to clear it.";
     }
-    return { ...failure, sent: sentInput(failure.code, reached, inputMethod, failure.message, inputSent) };
+    const sent = sentInput(failure.code, reached, inputMethod, failure.message, inputSent);
+    return { ...failure, sent, ...(sent && partial ? { partial } : {}) };
   }
 }
 
@@ -1503,6 +1815,8 @@ function readBatchStep(step: unknown): string | PlannedStep {
   const schemas = typeof action === "string" ? BATCH_STEP_SCHEMAS.get(action) : undefined;
   // The model's text is not quoted back: only the list it must choose from.
   if (typeof action !== "string" || !schemas) return `action must be one of ${[...BATCH_STEP_SCHEMAS.keys()].join(", ")}.`;
+  // Action-id ticket 04: the batch has the one action_id; a step's own would be a second, conflicting record, so it is refused, not ignored.
+  if ("action_id" in rest) return "action_id belongs to the whole batch, not to a step: give it as the batch's own parameter and leave it out of the steps.";
   const problem = schemaProblem(schemas.step, step, "");
   if (problem) return problem;
   const params = Object.fromEntries(Object.entries(rest).map(([name, value]) => [name === action && "action" in schemas.tool.inputSchema.properties ? "action" : name, value]));
@@ -2801,16 +3115,94 @@ function blockedLaunch(app: BlockedLaunch["blockedApp"], message: string): Block
  * app is that without more; otherwise the identity is looked up only when a raise in force could
  * be about this executable (`mayBeRaised`), so with no raises nothing more is asked of the helper.
  * `key` is the identity key when it was looked up.
+ *
+ * Terminal-unlock ticket 04: the user's unlock applies here as `authorize` applies it
+ * (`withUnlock`, before the raises). `packageFamily` is a `uwp:` app_id's family, before the helper
+ * says which executable it runs: an unlockable one is decided by its `package:` key. An executable
+ * in an unlockable package's install folder has its identity looked up, as only that identity is
+ * unlocked; any other name (the `wt` alias, a copy elsewhere) stays blocked without asking.
  */
-async function raisedTierOf(helper: HelperPort, session: LiveSession, appPath: string, ownPids: number[], known?: GrantView): Promise<{ tier: TierMatch; key?: string; priorKey?: string | null }> {
+async function raisedTierOf(helper: HelperPort, session: LiveSession, appPath: string, ownPids: number[], known?: GrantView, packageFamily?: string): Promise<{ tier: TierMatch; key?: string; priorKey?: string | null }> {
+  const familyKey = unlockableFamilyKey(packageFamily);
+  if (familyKey !== null) {
+    const view = known ?? (await session.grants(helper));
+    return { tier: await view.tierFor(familyKey, await withUnlock(helper, session, classifyApp(appPath, ownPids, undefined, packageFamily), familyKey)), key: familyKey };
+  }
   const builtIn = classifyApp(appPath, ownPids);
-  if (builtIn.tier === "blocked") return { tier: builtIn };
+  const unlockable = unlockableFamilyKey(packageFamilyFromPath(appPath)) !== null;
+  if (builtIn.tier === "blocked" && !unlockable) return { tier: builtIn };
   const view = known ?? (await session.grants(helper));
-  if (!view.raisedKeys().some((key) => mayBeRaised(key, appPath))) return { tier: builtIn };
+  if (!unlockable && !view.raisedKeys().some((key) => mayBeRaised(key, appPath))) return { tier: builtIn };
   const identity = await session.identify(helper, appPath);
   const key = identityKey(appPath, identity);
   const priorKey = priorSignerKey(identity);
-  return { tier: await view.tierFor(key, classifyApp(appPath, ownPids, undefined, identity?.package_family_name, identity?.original_name), priorKey), key, priorKey };
+  const classified = classifyApp(appPath, ownPids, undefined, identity?.package_family_name, identity?.original_name);
+  return { tier: await view.tierFor(key, await withUnlock(helper, session, classified, key), priorKey), key, priorKey };
+}
+
+/** Terminal-unlock ticket 04: `package:` and `family` when that is on the unlockable list (`UNLOCKABLE`), otherwise null. */
+function unlockableFamilyKey(family: string | null | undefined): string | null {
+  if (!family) return null;
+  const key = `package:${family.toLowerCase()}`;
+  return isUnlockableKey(key) ? key : null;
+}
+
+/**
+ * Terminal-unlock tickets 01, 04: `builtIn` with the user's unlock of the app of identity key `key`
+ * applied (`unlockedTier`), unlocks.json being read again whenever it changed. The one step the
+ * approval check, the launch pre-check and computer_list_apps' blocked marker share.
+ *
+ * Terminal-unlock ticket 05: then the Windows Terminal this AI client runs in (`clientHostTier`).
+ * `pid` is the process of the window being checked (every window the helper reports has one); a
+ * launch and a line of computer_list_apps have none (a launch starts a process of its own), so
+ * only a host that could not be read decides for them.
+ */
+async function withUnlock(helper: HelperPort, session: LiveSession, builtIn: TierMatch, key: string, pid?: number): Promise<TierMatch> {
+  if (!isUnlockableKey(key)) return builtIn;
+  const tier = unlockedTier(builtIn, key, (await session.unlocks(helper)).unlocked(key));
+  if (tier.unlock === undefined || (pid === undefined && tier.unlock !== "in_force")) return tier;
+  return clientHostTier(tier, await hostOf(helper, session, pid));
+}
+
+/**
+ * Terminal-unlock ticket 05: whether the process `pid` is the Windows Terminal this AI client runs
+ * in (`this`), whether that is `unknown`, or neither (null; also without a process). Its start time
+ * is asked only when its pid is a host's, so a process that took the pid of one that exited is not
+ * taken for it.
+ */
+async function hostOf(helper: HelperPort, session: LiveSession, pid: number | undefined): Promise<"this" | "unknown" | null> {
+  const host = await session.clientHost(helper);
+  if (host.kind === "unknown") return "unknown";
+  if (host.kind === "none" || pid === undefined) return null;
+  if (!host.processes.some((process) => process.pid === pid)) return null;
+  let started: number | null = null;
+  try {
+    const info = readProcessInfo(await helper.request("process_info", { pid }));
+    if (info.state === "running") started = info.startedAt.getTime();
+  } catch {
+    // Not known to be another process: taken for the host.
+  }
+  return isHostProcess(host.processes, pid, started) ? "this" : null;
+}
+
+/**
+ * Terminal-unlock ticket 05: the helper's `process_ancestors` of this server's own process, as a
+ * `ClientHost`; one that could not be read is logged (`client_host_unknown`). Review fix:
+ * `answered` is false when the request failed (a helper error, a timeout), which is not kept, and a
+ * stop (`interrupted`) is thrown, the call's own answer, rather than taken for a host it could not read.
+ */
+async function askClientHost(helper: HelperPort, record: (event: ClientHostUnknownEvent) => Promise<void>): Promise<{ host: ClientHost; answered: boolean }> {
+  let host: ClientHost;
+  let answered = true;
+  try {
+    host = clientHostOf(await helper.request("process_ancestors", { pid: process.pid }));
+  } catch (error) {
+    if (error instanceof ToolFailure && error.code === "interrupted") throw error;
+    host = clientHostFailed(error instanceof ToolFailure ? error.code : undefined);
+    answered = false;
+  }
+  if (host.kind === "unknown") await record({ event: "client_host_unknown", ...host.event });
+  return { host, answered };
 }
 
 /**
@@ -2819,8 +3211,8 @@ async function raisedTierOf(helper: HelperPort, session: LiveSession, appPath: s
  * tier are refused before the lock; anything else goes on to the approval itself. Ticket 96: the
  * tier is the effective one (`raisedTierOf`), so an app the user raised to blocked is refused here.
  */
-async function launchRefusal(helper: HelperPort, session: LiveSession, app: string, name: string, frameHost = true): Promise<BlockedLaunch | null> {
-  const { tier, key, priorKey } = await raisedTierOf(helper, session, app, [process.pid, helper.pid() ?? -1]);
+async function launchRefusal(helper: HelperPort, session: LiveSession, app: string, name: string, frameHost = true, packageFamily?: string): Promise<BlockedLaunch | null> {
+  const { tier, key, priorKey } = await raisedTierOf(helper, session, app, [process.pid, helper.pid() ?? -1], undefined, packageFamily);
   const decision = decide({ app: { path: app, name, key: key ?? appKey(app) }, tier, session: NOTHING_REMEMBERED, launch: frameHost });
   return decision.kind === "refuse" ? blockedLaunch({ path: app, tier: tier.tier, priorKey, ...(key === undefined ? {} : { key }) }, decision.reason) : null;
 }
@@ -2898,7 +3290,9 @@ async function appIdTarget(helper: HelperPort, session: LiveSession, resolveApp:
   const named = appIdProgramName(parsed.form, parsed.rest);
   if (named.length > 0) {
     // An exe: id names its path (`named` is `parsed.rest`), which is checked like `app`.
-    const refused = await launchRefusal(helper, session, named, path.win32.basename(named).replace(/\.exe$/i, ""), parsed.form === "exe");
+    // Terminal-unlock ticket 04: a uwp: id's package family decides whether an unlock reaches it.
+    const family = parsed.form === "uwp" ? parsed.rest.split("!")[0] : undefined;
+    const refused = await launchRefusal(helper, session, named, path.win32.basename(named).replace(/\.exe$/i, ""), parsed.form === "exe", family);
     if (refused) return refused;
   }
   if (parsed.form === "exe") {
@@ -3539,7 +3933,9 @@ type Question =
 function dialogOnlyReason(question: Question): string {
   if (question.kind === "read_clipboard") return "reading the clipboard is asked through the Windows dialog only";
   if (question.kind === "system_key") return "a dangerous key combination is asked through the Windows dialog only";
-  return question.kind === "approve_app" ? "an app that can be always allowed is asked through the Windows dialog only" : "this question is asked through the Windows dialog only";
+  if (question.kind !== "approve_app") return "this question is asked through the Windows dialog only";
+  // Terminal-unlock ticket 01: the dialog without Always allow is an app the user unlocked (`Decision.channel`).
+  return question.alwaysAllow === null ? "an app the user unlocked from the blocked tier is asked through the Windows dialog only" : "an app that can be always allowed is asked through the Windows dialog only";
 }
 
 /**
@@ -3673,7 +4069,11 @@ async function authorize(mcp: Server, helper: HelperPort, approvals: SessionAppr
   const key = identityKey(info.app, identity);
   // Ticket 94: the user's grants and raised tiers, read again whenever grants.json changed.
   const grantView = info.app_unresolved ? null : await session.grants(helper);
-  const builtIn = classifyApp(info.app, ownPids, info.pid, identity?.package_family_name, identity?.original_name);
+  const classified = classifyApp(info.app, ownPids, info.pid, identity?.package_family_name, identity?.original_name);
+  // Terminal-unlock ticket 01: an unlockable app's unlock record, read again whenever unlocks.json
+  // changed, comes before the user's raises (which can only make it stricter again).
+  // Ticket 05: and the Windows Terminal process this AI client runs in, blocked whatever the unlock.
+  const builtIn = grantView ? await withUnlock(helper, session, classified, key, info.pid) : classified;
   const priorKey = priorSignerKey(identity);
   const tier = grantView ? await grantView.tierFor(key, builtIn, priorKey) : builtIn;
   const app: NotedApp = { path: info.app, tier: tier.tier, key, priorKey };
@@ -4046,12 +4446,22 @@ function isBlockedApp(app: AppInfo): boolean {
  * raised to blocked by the user, as `effectiveTier` decides it for a launch: a `uwp:` app by its
  * package family's key, an `exe:` app by its path and a `shell:` app by the program it runs
  * (`raisedTierOf`, which looks an identity up only when a raise could be about that file).
+ * Terminal-unlock ticket 04: a `uwp:` app of an unlockable package is marked as a launch of its
+ * app_id is pre-checked (`raisedTierOf` by its family), so the user's unlock clears the mark.
  */
 async function blockedApps(helper: HelperPort, session: LiveSession, apps: AppInfo[]): Promise<boolean[]> {
   const view = await session.grants(helper);
   const raised = view.raisedKeys();
   const blocked: boolean[] = [];
   for (const app of apps) {
+    const colon = app.app_id.indexOf(":");
+    const form = colon < 0 ? "" : app.app_id.slice(0, colon).toLowerCase();
+    const rest = app.app_id.slice(colon + 1);
+    const unlockableFamily = form === "uwp" ? rest.split("!")[0] : undefined;
+    if (unlockableFamilyKey(unlockableFamily) !== null) {
+      blocked.push((await raisedTierOf(helper, session, appIdProgramName(form, rest), [], view, unlockableFamily)).tier.tier === "blocked");
+      continue;
+    }
     if (isBlockedApp(app)) {
       blocked.push(true);
       continue;
@@ -4060,9 +4470,6 @@ async function blockedApps(helper: HelperPort, session: LiveSession, apps: AppIn
       blocked.push(false);
       continue;
     }
-    const colon = app.app_id.indexOf(":");
-    const form = colon < 0 ? "" : app.app_id.slice(0, colon).toLowerCase();
-    const rest = app.app_id.slice(colon + 1);
     if (form === "uwp") {
       const family = (rest.split("!")[0] ?? "").toLowerCase();
       const key = `package:${family}`;

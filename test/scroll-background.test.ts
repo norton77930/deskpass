@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Reference-gaps G5 (ticket 09), seam A (the server with a scripted helper): computer_scroll is delivered in the
 // background by default, through the helper's ScrollPattern path, with the mechanisms a background click has
@@ -65,7 +65,7 @@ async function scroll(harness: Harness, extra: Record<string, unknown> = {}, too
   const args = { window_id: "5", x: 20, y: 30, direction: "down", ...extra };
   const result = (await harness.client.callTool({ name: tool, arguments: args })) as ToolResult;
   const made = ((await harness.requests()) as Logged[]).slice(before);
-  return { result, text: textContent(result), made, order: made.map((entry) => entry.method ?? ""), sent: made.find((entry) => entry.method === "scroll") };
+  return { result, text: unlabelledText(result), made, order: made.map((entry) => entry.method ?? ""), sent: made.find((entry) => entry.method === "scroll") };
 }
 
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
@@ -232,7 +232,7 @@ test("the helper's no_scroll_pattern reaches the model with its reason and a for
     const { result, text } = await scroll(harness);
     assert.equal(result.isError, true);
     assert.equal(text, `background_unavailable\n${message}`);
-    assert.deepEqual(result.structuredContent, { reason: "no_scroll_pattern", recommended: "foreground" });
+    assert.deepEqual(result.structuredContent, { reason: "no_scroll_pattern", recommended: "foreground", sent: false, outcome: "not_performed" });
     const calls = await toolCalls(harness);
     assert.deepEqual([calls[0]?.result, calls[0]?.delivery, calls[0]?.reason], ["background_unavailable", "background", "no_scroll_pattern"]);
   } finally {
@@ -246,7 +246,7 @@ test("a minimized window is background_unavailable (minimized) before the overla
     const { result, text, order } = await scroll(harness);
     assert.equal(code(text), "background_unavailable", text);
     assert.ok(text.includes(RETRY), text);
-    assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground" });
+    assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground", sent: false, outcome: "not_performed" });
     for (const method of ["overlay_show", "activate_window", "scroll"]) assert.ok(!order.includes(method), order.join(", "));
   } finally {
     await harness.close();
@@ -399,7 +399,7 @@ test("a batch scroll step the helper refuses with no_scroll_pattern stops the ba
     const lines = textContent(result).split("\n");
     assert.equal(result.isError, true);
     assert.equal(lines[1], "stopped at step 1 of 2: background_unavailable");
-    assert.match(lines[2] ?? "", /^\[1\] scroll: background_unavailable \(sent: false\) /);
+    assert.match(lines[2] ?? "", /^\[1\] scroll: background_unavailable \(sent: false, outcome: not_performed\) /);
     assert.equal(lines[3], "[2] wait: not run");
   } finally {
     await harness.close();

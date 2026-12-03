@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 64: computer_set_value (seam A, the server with a scripted helper).
 
@@ -65,7 +65,7 @@ async function setAnswered(answer: FakeHandler, index = 1, extra: Record<string,
   });
   try {
     await readTree(harness);
-    const text = textContent(await setValue(harness, { element_index: index, value: SENT, ...extra }));
+    const text = unlabelledText(await setValue(harness, { element_index: index, value: SENT, ...extra }));
     return { text, sent: await logged(harness, "set_value"), elicitations: [...harness.elicitations] };
   } finally {
     await harness.close();
@@ -337,7 +337,7 @@ async function setOnce(extra: Record<string, unknown>, answer: FakeHandler = { r
     await readTree(harness);
     const result = (await setValue(harness, { element_index: index, value: SENT, ...extra })) as ToolResult;
     await harness.finish();
-    return { result, text: textContent(result), sent: await logged(harness, "set_value"), order: await methods(harness), calls: await toolCalls(harness) };
+    return { result, text: unlabelledText(result), sent: await logged(harness, "set_value"), order: await methods(harness), calls: await toolCalls(harness) };
   } finally {
     await harness.close();
   }
@@ -396,7 +396,7 @@ test("ticket 139: a minimized window in background delivery is background_unavai
   assert.equal(code(result), "background_unavailable", text);
   assert.ok(text.includes(RETRY), text);
   assert.ok(!text.includes(SENT), text);
-  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground" });
+  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground", sent: false, outcome: "not_performed" });
   assert.equal(sent.length, 0);
   for (const method of ["overlay_show", "activate_window"]) assert.ok(!order.includes(method), order.join(", "));
 });
@@ -411,7 +411,7 @@ test("ticket 139: the helper's background_unavailable reaches the model with its
   const message = `The target window is minimized, so the action cannot be delivered in the background and nothing was sent. ${RETRY}.`;
   const { result, text } = await setOnce({}, { error: { code: "background_unavailable", message, data: { reason: "minimized", recommended: "foreground", input_sent: false } } });
   assert.equal(text, `background_unavailable\n${message}`);
-  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground" });
+  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground", sent: false, outcome: "not_performed" });
 });
 
 test("ticket 139: dialog_open in background delivery reaches the model as today", async () => {

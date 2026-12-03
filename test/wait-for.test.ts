@@ -284,7 +284,7 @@ test("as a batch step it succeeds and the batch goes on; a timeout stops the bat
     assert.equal(stopped.result.isError, true);
     assert.equal(stopped.lines[0], "wait_timeout");
     assert.equal(stopped.lines[1], "stopped at step 1 of 2: wait_timeout");
-    assert.match(stopped.lines[2] ?? "", /^\[1\] wait_for: wait_timeout \(sent: false\) /);
+    assert.match(stopped.lines[2] ?? "", /^\[1\] wait_for: wait_timeout \(sent: false, outcome: not_performed\) /);
     assert.equal(stopped.lines[3], "[2] wait: not run");
   });
 });

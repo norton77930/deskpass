@@ -309,7 +309,7 @@ test("a batch step goes through the same check: refused, it stops the batch and 
     });
     assert.equal(result.isError, true);
     const text = textContent(result);
-    assert.match(text, /\[1\] press_key: approval_declined \(sent: false\) /);
+    assert.match(text, /\[1\] press_key: approval_declined \(sent: false, outcome: not_performed\) /);
     assert.match(text, /\[2\] press_key: not run/);
     assert.deepEqual(await acting(harness), []);
   });
@@ -488,7 +488,7 @@ for (const [label, args] of [
       await withPreparedWindow({ ask_user: [allow] }, async (harness, since) => {
         const refused = await harness.client.callTool({ name: "computer_click", arguments: { window_id: "5", ...args, ...delivery, modifiers: ["win"] } });
         assert.equal(code(refused), "background_unavailable");
-        assert.deepEqual(refused.structuredContent, { reason: "needs_pointer", recommended: "foreground" });
+        assert.deepEqual(refused.structuredContent, { reason: "needs_pointer", recommended: "foreground", sent: false, outcome: "not_performed" });
         assert.deepEqual(await asks(harness), [], "the refusal is not preceded by a dialog");
         assert.deepEqual(await systemKeyEvents(harness), []);
         assert.deepEqual((await since()).filter((method) => ACTING.includes(method)), []);
@@ -558,7 +558,7 @@ for (const [label, step] of [
       const result = await harness.client.callTool({ name: "computer_batch", arguments: { steps: [step, { action: "press_key", window_id: "5", key: "ctrl+s" }] } });
       assert.equal(result.isError, true);
       const text = textContent(result);
-      assert.match(text, new RegExp(`\\[1\\] ${step.action}: approval_declined \\(sent: false\\) `));
+      assert.match(text, new RegExp(`\\[1\\] ${step.action}: approval_declined \\(sent: false, outcome: not_performed\\) `));
       assert.match(text, /\[2\] press_key: not run/);
       assert.deepEqual((await since()).filter((method) => ACTING.includes(method)), []);
       assert.deepEqual((await systemKeyAsks(harness)).map(({ combination }) => combination), ["win"]);

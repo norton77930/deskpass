@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { connectServer, textContent } from "./harness.ts";
+import { connectServer, textContent, unlabelledText } from "./harness.ts";
 
 const demo = {
   window_id: "5",
@@ -55,10 +55,10 @@ test("type_text that stops at the time limit or where the text closed the window
     assert.match(description, /another call/);
     const long = await harness.client.callTool({ name: "computer_type_text", arguments: { window_id: "5", text: "long" } });
     assert.equal(long.isError, true);
-    assert.equal(textContent(long), `input_failed\n${limit}`);
+    assert.equal(unlabelledText(long), `input_failed\n${limit}`);
     const short = await harness.client.callTool({ name: "computer_type_text", arguments: { window_id: "5", text: "ab\ncd" } });
     assert.equal(short.isError, true);
-    assert.equal(textContent(short), `input_failed\n${closed}`);
+    assert.equal(unlabelledText(short), `input_failed\n${closed}`);
   } finally {
     await harness.close();
   }

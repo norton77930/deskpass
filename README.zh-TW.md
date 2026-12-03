@@ -51,13 +51,13 @@
 2. 用 release 說明裡的 SHA-256 檢查它:
 
    ```powershell
-   Get-FileHash .\deskpass-0.2.0.zip -Algorithm SHA256
+   Get-FileHash .\deskpass-0.3.0.zip -Algorithm SHA256
    ```
 
    Release 由 [Release workflow](.github/workflows/release.yml) 從打了 tag 的原始碼
    建置,並附有簽署過的建置來源證明(build provenance)。裝了
    [GitHub CLI](https://cli.github.com/) 的話,可以確認 zip 就是它建置的那一份:
-   `gh attestation verify deskpass-0.2.0.zip --repo norton77930/deskpass`。
+   `gh attestation verify deskpass-0.3.0.zip --repo norton77930/deskpass`。
 
 3. 解壓縮 zip,在解壓縮出來的資料夾開 PowerShell,執行:
 
@@ -69,6 +69,24 @@
 時在 Claude Code 註冊;建立開始功能表捷徑「Deskpass 設定」;並印出這台電腦的 MCP server
 定義、複製到剪貼簿,給其他 client 使用(見 [MCP client 設定](#mcp-client-設定))。完成後
 重新啟動你的 AI client。
+
+**Agent skill:** 安裝腳本也會裝上 `deskpass` skill。它是一份簡短的指引,教 AI 把這些工具用好
+(先讀 UI 樹再截圖、在背景對元素操作、把幾個步驟合成一批並等條件成立、用讀文字取代截圖、
+依錯誤碼恢復)。
+
+- **放在哪裡。** 安裝資料夾 `%LOCALAPPDATA%\Programs\Deskpass\skills\deskpass` 一定會留一份,
+  安裝結束時會印出它的路徑。有 Claude Code 時(它的設定資料夾存在,或 PATH 上有 `claude`),
+  另一份放到 `<設定資料夾>\skills\deskpass`。設定資料夾是 `CLAUDE_CONFIG_DIR`(有設的話),
+  否則是 `%USERPROFILE%\.claude`;它必須是完整路徑(相對路徑不會被採用,也不會改用預設值;安裝程式會說 `CLAUDE_CONFIG_DIR` 不是完整路徑)。
+- **升級。** Claude Code 那一份帶有標記檔 `.deskpass-skill.json`。有標記的資料夾,下次安裝時
+  整個替換成新版,舊版的檔案不會留下。
+- **你自己建的資料夾。** 那個位置上沒有標記的 `deskpass` 資料夾(或是 junction、符號連結),
+  永遠不會被覆蓋或刪除:安裝腳本
+  會顯示警告、不為 Claude Code 安裝 skill,其餘的安裝照常完成。把你的資料夾改名或移走,再執行
+  一次 `install.ps1` 就會裝上。
+- **沒有 Claude Code。** skill 這一步會跳過,不算錯誤。安裝資料夾裡那一份仍然在:給其他 AI
+  client 用的話,把那個資料夾(`SKILL.md` 與 `references\`)複製到該 client 的 skills 資料夾。
+  release zip 裡也有同樣的檔案,放在 `skills\deskpass`。
 
 **SmartScreen:** helper 與腳本都沒有程式碼簽章。`install.ps1` 會替安裝好的檔案解除「從網路
 下載」的標記,所以 SmartScreen 通常不會出聲;如果它還是警告,先確認 zip 與公布的 SHA-256
@@ -85,7 +103,13 @@ zh-MO 或任何 zh-Hant 語言時是繁體中文,其他是英文。把環境變�
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\uninstall.ps1"
 ```
 
-`%LOCALAPPDATA%\deskpass` 裡的設定與日誌會保留,加上 `-RemoveData` 才一起刪。
+`%LOCALAPPDATA%\deskpass` 裡的設定與日誌會保留,加上 `-RemoveData` 才一起刪。就算加了
+`-RemoveData`,登錄機碼 `HKCU\Software\Deskpass\UnlockFloor`(Windows Terminal 解除紀錄的防回復
+底線)也會刻意保留,解除安裝腳本會說明怎麼自己刪:
+`reg delete "HKCU\Software\Deskpass\UnlockFloor" /f`。Claude Code 設定
+資料夾裡的 skill 只有帶 Deskpass 標記時才會移除,找的規則和安裝時相同(所以安裝之後如果
+`CLAUDE_CONFIG_DIR` 變了,舊位置的那一份會留著);沒有標記的資料夾會保留,並說明原因。其他
+skill 與該資料夾裡的其他東西都不會動。安裝資料夾裡的那一份隨程式檔一起刪除。
 
 ## 運作方式
 
@@ -96,6 +120,16 @@ Deskpass 分成兩個行程。Node.js 的 MCP server 負責所有政策判斷:�
 - **逐 App 核准。** AI 第一次要用某個 App 時會問你。「本次允許」只到這個 session 結束;
   「永遠允許」只對有簽章的 App 提供,記在有簽章保護的授權檔裡。終端機、登錄編輯程式、
   工作管理員與 UAC 視窗一律封鎖;瀏覽器、郵件、檔案總管與密碼管理工具每個 session 都要問。
+- **唯一可以由你解除的封鎖:商店版 Windows Terminal。** 如果你要讓 AI 在真的終端機裡測試
+  agent,或在錄製示範時替你在 Claude Code 裡打字,可以在設定網頁解除商店版 Windows
+  Terminal 的封鎖(只有這一個 App)。Deskpass 會跳出自己的確認視窗,列出風險,你在那裡按
+  「允許」才生效,AI 不能替你按。解除後它是高風險:每個 session 都用 Deskpass 自己的對話框
+  問你,沒有「永遠允許」,「重新封鎖」立刻生效。風險是真的:AI 能在終端機裡執行任何程式,
+  能替終端機裡的 Claude Code 等程式按下權限詢問,終端機輸出的文字也可能誘導 AI。AI 一律
+  不能操作承載它自己 AI client 的那個 Windows Terminal;請把 AI client 開在 Terminal App 裡面,
+  或改開在別處,例如 VS Code 的終端機。Windows Terminal Preview、免安裝版與其他終端機仍然封鎖。理由與細節見
+  [ADR 0004](docs/adr/0004-user-can-unlock-the-store-windows-terminal.md)(英文),步驟見
+  [使用手冊](docs/user-guide.zh-TW.md)。
 - **先讀 UI 樹。** `computer_get_ui_tree` 列出視窗的控制項並編號;帶 `element_index` 的
   `computer_click`、`computer_element_action` 與 `computer_set_value` 對它們動作。截圖會
   縮到模型的影像預算內,座標再換算回去。大型 App 可以少讀一點:AI 可以傳 `max_depth`
@@ -111,7 +145,9 @@ Deskpass 分成兩個行程。Node.js 的 MCP server 負責所有政策判斷:�
   前景視窗、滑鼠游標或選取範圍。密碼欄位在讀取之前就會被拒絕;元素沒有文字可讀時會如實說明;
   App 在 3 秒內沒回應就不回傳任何文字(每一段各有 3 秒。文字都從開頭讀起,所以很長的文件越後面
   的段落越慢)。文字放在獨立的區塊,標明是 App 內容、不是你的指令。操作紀錄只記 App、範圍與
-  字數,不記文字本身。
+  字數,不記文字本身。VS Code 的程式編輯器要把設定 `editor.accessibilitySupport` 設為 `on`
+  才會提供文字(預設的 `auto` 對 Deskpass 來說仍是關閉);設為 `on` 後,AI 讀得到游標附近約
+  500 行(`editor.accessibilityPageSize`)以及你在編輯器裡的選取。
 - **等待視窗或元素。** `computer_wait_for` 最多等 30 秒,條件可以是標題含某段文字的視窗出現、
   某個視窗關閉,或名稱或值含某段文字的元素出現或消失(例如「載入中」)。等視窗只讀視窗清單,
   不需要核准。等元素的核准方式與讀 UI 樹相同:App 要獲准,Deskpass 也會取得它的鎖。兩者都
@@ -127,7 +163,18 @@ Deskpass 分成兩個行程。Node.js 的 MCP server 負責所有政策判斷:�
   多按其他鍵也一樣。`computer_press_key` 要等你在 Deskpass 自己的 Windows 對話框裡,對該 App
   允許該組合之後才會送出。按住 Win 鍵的點擊或拖曳需要同樣的同意,也共用同一個回答。回答只到
   MCP server 重新啟動為止,不會寫入磁碟,每次詢問與回答都會記錄 App 與組合鍵。
+- **不重複執行,並說清楚做了沒。** 會改變狀態的呼叫可以帶一個 AI 自己取的 `action_id`。
+  用同一個 `action_id` 再送同一個呼叫,會拿回第一次的結果(第一行標示為重播),
+  不會再做一次,即使第一次呼叫還在等你回答核准詢問。AI client 在 Deskpass 送出任何輸入
+  之前取消呼叫時,就什麼都不送,你對核准詢問的回答照樣記住。AI 被告知:每個新動作用新的
+  `action_id`,只有沒收到結果、要重送同一個呼叫時才沿用。這些紀錄只留在 server 的記憶體
+  (10 分鐘,最多 200 筆),不寫入磁碟。這類呼叫失敗時,結果會說明輸入有沒有送出:`outcome`
+  是 `not_performed`(什麼都沒送出,可以安全重做)、`partial`(只送出一部分輸入)或
+  `unknown`(輸入已送出,不知道有沒有生效)。遇到 `partial` 或 `unknown`,AI 會先看畫面,
+  不會重做。AI 若連續三次以同一個錯誤失敗同一個呼叫,錯誤訊息會請它換方法;這只是提醒,
+  不會拒絕。
 - **日誌不記內容。** 日誌記下每個動作與它操作的 App,不記輸入的文字、剪貼簿內容或截圖。
+  會改變狀態的呼叫失敗時還會記下 `outcome`,帶 `action_id` 的呼叫還會記下編號與是否為重播。
 
 設計說明、每個工具與技術限制見 [docs/development.md](docs/development.md)(英文)。
 術語定義在 [CONTEXT.md](CONTEXT.md),設計決定在 [docs/adr/](docs/adr/)。
@@ -192,8 +239,13 @@ args = ["C:\\Users\\<you>\\AppData\\Local\\Programs\\Deskpass\\dist\\index.js"]
 名稱隨你取。改完 client 的設定後,重新啟動 client。
 
 已知限制:不支援 MCP elicitation 的 client,會改由 Windows 核准對話框詢問,而不是在 client
-裡詢問。如果那個 client 的工具呼叫逾時比你回答對話框的時間短,即使你按了允許,這次呼叫
-也可能在 client 端失敗。這時先在對話框按允許,再請 agent 重做一次;核准會依你的設定記住。
+裡詢問。如果那個 client 的工具呼叫逾時比你回答對話框的時間短,client 可能在對話框還開著時就
+放棄這次呼叫。Deskpass 用兩種方式避免動作做兩次。client 若在送出任何輸入之前取消呼叫
+(MCP 取消),你按允許之後也什麼都不會送出,而且你的回答會被記住,重試時不會再問。
+agent 若用同一個 `action_id` 重送呼叫,Deskpass 會回傳第一次的結果,不會再做一次。Claude
+Code(以 2.1.334 確認過)在工具逾時時會送出取消,所以逾時之後才回答的核准不會送出任何輸入;
+`action_id` 重送則保護不會送出取消的 client。沒有帶 `action_id` 就重複的呼叫沒有這層保護。這時先在對話框
+按允許,再請 agent 重做一次;核准會依你的設定記住。
 
 完整的繁體中文使用手冊(第一次核准、設定網頁、背景操作、緊急停止、SmartScreen、解除安裝)
 在 [docs/user-guide.zh-TW.md](docs/user-guide.zh-TW.md)。
@@ -214,6 +266,13 @@ args = ["C:\\Users\\<you>\\AppData\\Local\\Programs\\Deskpass\\dist\\index.js"]
 
 - 只支援 Windows 10(2004 以上)與 Windows 11。
 - 不能操作以系統管理員身分執行的視窗,Deskpass 也不會替自己提升權限。
+- 解除封鎖的 Windows Terminal:Windows Terminal 1.18 以上所有視窗共用一個程序,所以 AI
+  client 若跑在這種視窗裡,所有 Windows Terminal 視窗都會對 AI 封鎖;請把 AI client 改開在
+  別處。Deskpass 讀不到 AI client 往上的程序時,不認任何 Windows Terminal 的解除,直到
+  helper 能回答(失敗的查詢下次檢查會再問一次)。Windows Terminal 若是預設終端機,而執行 AI
+  client 的 shell 是從「開始」或「執行」啟動的,承載它的 Windows Terminal 不在那串程序裡,
+  認不出來(Windows 11 會把主控台交給它);請在 Terminal App 裡面啟動 AI client,或在
+  Windows Terminal 以外(例如 VS Code)。
 - 沒有簽章的 App 是依路徑認出來的:程式搬了位置,或之後換成有簽章的版本,你對它做的
   設定(例如封鎖)就不再套用,而且日誌不會提醒。有簽章但檔名和版本資訊裡的原始檔名不同
   (改名的副本)、或沒有版本資訊的 App 也一樣,只能允許一次。有簽章的 Electron App(例如

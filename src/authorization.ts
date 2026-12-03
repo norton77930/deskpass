@@ -1,6 +1,6 @@
 import type { ApprovalAnswer, ApprovalChannel } from "./log.ts";
 import { isSignedKey } from "./grants.ts";
-import { blockedMessage, denialMessage, launchBlockedMessage, type TierMatch } from "./policy.ts";
+import { blockedMessage, clientHostBlockedMessage, denialMessage, launchBlockedMessage, unlockableBlockedMessage, type TierMatch } from "./policy.ts";
 
 /**
  * Ticket 91: the authorization decision, in one place. A pure function of the app, its tier and
@@ -75,7 +75,8 @@ export type Decision =
        * `elicitation_or_dialog`: the client's form elicitation when it declares it, otherwise the
        * helper's dialog. Ticket 95: `dialog`, the helper's dialog and nothing else, for an app that
        * can be always allowed, so its third button is seen and no channel the model can reach
-       * answers for it; when the dialog cannot be shown, the user is not asked.
+       * answers for it; when the dialog cannot be shown, the user is not asked. Terminal-unlock
+       * ticket 01: `dialog` with two buttons for an app the user unlocked (`unlock: in_force`).
        */
       channel: "elicitation_or_dialog" | "dialog";
       buttons: readonly ("refuse" | "allow_once" | "allow_always")[];
@@ -97,7 +98,16 @@ export function decide({ app, tier, session, window, launch = false, granted = f
     if (notLaunchable) return { kind: "refuse", code: "blocked_app", reason: notLaunchable, log: { channel: null, answer: "blocked" } };
   }
   if (tier.tier === "blocked") {
-    const reason = tier.why === null ? denialMessage("blocked_app", app.name) : blockedMessage(app.name, tier.why);
+    // Terminal-unlock ticket 01: an unlockable app still blocked says the user can unlock it.
+    // Ticket 05: the terminal this AI client runs in says where else the client can run.
+    const reason =
+      tier.why === null
+        ? denialMessage("blocked_app", app.name)
+        : tier.clientHost
+          ? clientHostBlockedMessage(app.name, tier.clientHost)
+          : tier.unlock === "available"
+            ? unlockableBlockedMessage(app.name, tier.why)
+            : blockedMessage(app.name, tier.why);
     return { kind: "refuse", code: "blocked_app", reason, log: { channel: null, answer: "blocked" } };
   }
   // Ticket 90: a refusal the user gave in this session stands; the user is not asked again.
@@ -115,6 +125,8 @@ export function decide({ app, tier, session, window, launch = false, granted = f
   // Ticket 94: a normal app's always-allow grant allows it without asking; a high-risk app's never does.
   if (granted && tier.tier === "normal") return { kind: "allow", log: { channel: "grant", answer: "allow_always" }, alwaysAllow };
   if (session.allowed) return { kind: "allow", log: { channel: "session", answer: "allow_once" }, alwaysAllow };
+  // Terminal-unlock ticket 01: an app the user unlocked is asked through the helper's dialog only, which the model cannot answer from inside it.
+  if (tier.unlock === "in_force") return { kind: "ask", channel: "dialog", buttons: ["refuse", "allow_once"], alwaysAllow };
   if (alwaysAllow.available) return { kind: "ask", channel: "dialog", buttons: ["refuse", "allow_once", "allow_always"], alwaysAllow };
   return { kind: "ask", channel: "elicitation_or_dialog", buttons: ["refuse", "allow_once"], alwaysAllow };
 }

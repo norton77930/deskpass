@@ -187,6 +187,13 @@ function describe(value: Fields, options: Required<Pick<LogReadOptions, "localTi
     if (event === "tier_raised") return row(fill(done.tierRaised, { where, app: shown, tier, removed }));
     if (event === "tier_raise_removed") return row(fill(done.tierRaiseRemoved, { where, app: shown }));
     if (event === "grant_revoked") return row(fill(done.grantRevoked, { where, app: shown }));
+    // Terminal-unlock ticket 03: the confirm window's answer is the row's tag.
+    if (event === "tier_unlocked") return row(fill(done.tierUnlocked, { where, app: shown }), LOG_TEXT.unlockResults.allowed);
+    if (event === "tier_relocked") return row(fill(done.tierRelocked, { where, app: shown }));
+    if (event === "unlock_confirm") {
+      const result = str(value.result);
+      return row(fill(done.unlockConfirm, { where, app: shown }), LOG_TEXT.unlockResults[result] ?? result);
+    }
   }
 
   const channel = typeof value.channel === "string" ? value.channel : null;

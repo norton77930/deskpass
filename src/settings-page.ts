@@ -1,4 +1,5 @@
-import { SETTINGS_TEXT, type SettingsText } from "./settings-strings.ts";
+import { CONFIRM_CHANGE_DIALOG_MS } from "./config.ts";
+import { fill, SETTINGS_TEXT, type SettingsText } from "./settings-strings.ts";
 
 /**
  * Ticket 112: the settings page's static files, served by the settings server as they are: one HTML
@@ -31,10 +32,18 @@ function scriptJson(value: unknown): string {
 function tagTones(LOG_TEXT: SettingsText["logRows"]): { ok: string[]; ask: string[]; bad: string[] } {
   const results = Object.entries(LOG_TEXT.results).filter(([name]) => name !== "ok").map(([, tag]) => tag);
   const answers = LOG_TEXT.approval.answers;
+  // Terminal-unlock ticket 03: an allowed unlock is an answer you gave; one that unlocked nothing is not good news.
+  const { allowed, ...unlockedNothing } = LOG_TEXT.unlockResults;
   return {
     ok: [LOG_TEXT.results.ok!],
-    ask: [answers.allow_once!, answers.allow_always!, LOG_TEXT.approval.grantAllowAlways, LOG_TEXT.approval.sessionAllowOnce],
-    bad: [...results, ...["refuse", "timeout", "unavailable", "refused_earlier", "blocked"].map((name) => answers[name]!), ...Object.values(LOG_TEXT.grantInvalid.reasons), LOG_TEXT.mismatch.result],
+    ask: [answers.allow_once!, answers.allow_always!, LOG_TEXT.approval.grantAllowAlways, LOG_TEXT.approval.sessionAllowOnce, allowed!],
+    bad: [
+      ...results,
+      ...["refuse", "timeout", "unavailable", "refused_earlier", "blocked"].map((name) => answers[name]!),
+      ...Object.values(LOG_TEXT.grantInvalid.reasons),
+      LOG_TEXT.mismatch.result,
+      ...Object.values(unlockedNothing),
+    ],
   };
 }
 
@@ -46,6 +55,8 @@ export function appPageHtml(pollMs: number, T: SettingsText = SETTINGS_TEXT): st
   const states = p.states
     .map((state) => `<div class="state"><span class="state-name state-${e(state.tier)}">${e(state.name)}</span><span class="muted small">${e(state.text)}</span></div>`)
     .join("");
+  // Terminal-unlock ticket 03: the confirming card says how long the confirm window waits.
+  const unlockText = { ...p.unlock, confirmingText: fill(p.unlock.confirmingText, { seconds: Math.round(CONFIRM_CHANGE_DIALOG_MS / 1000) }) };
   return `<!doctype html>
 <html lang="${e(T.lang)}">
 <head>
@@ -71,6 +82,10 @@ export function appPageHtml(pollMs: number, T: SettingsText = SETTINGS_TEXT): st
 <div class="stopped" id="stopped" role="alert" hidden>${e(p.stopped)}</div>
 <main>
   <div class="view" id="view-apps">
+  <section class="unlock-banner" id="unlock-banner" role="status" aria-label="${e(p.unlock.bannerLabel)}" hidden>
+    <span id="unlock-banner-text"></span>
+    <button type="button" class="unlock-relock" id="unlock-banner-relock">${e(p.unlock.relock)}</button>
+  </section>
   <section class="card intro">
     <div class="intro-head">
       <h1>${e(p.heading)}</h1>
@@ -124,7 +139,7 @@ export function appPageHtml(pollMs: number, T: SettingsText = SETTINGS_TEXT): st
     <p class="muted small log-foot" id="log-foot"></p>
   </div>
 </main>
-<script type="application/json" id="deskpass-text">${scriptJson({ ...p, log: l, tones: tagTones(T.logRows) })}</script>
+<script type="application/json" id="deskpass-text">${scriptJson({ ...p, unlock: unlockText, log: l, tones: tagTones(T.logRows) })}</script>
 <script src="/app.js"></script>
 </body>
 </html>
@@ -208,6 +223,18 @@ dl.tech dd{margin:0;font-family:"IBM Plex Mono",Consolas,monospace;overflow-wrap
 .notice{margin:0;padding:10px 12px;border-radius:8px;background:#e3f1e8;color:#1f5c38;font-size:14px}
 .notice-error{background:#f7e2df;color:#8f2820}
 .notice-info{background:#e5edf8;color:#1d3f73}
+.unlock-tag{display:inline-block;margin-left:6px;padding:0 8px;border-radius:99px;font-size:12px;background:#faefda;color:#7a4705;border:1px solid #ecd3a3}
+.unlock-banner{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;padding:12px 16px;border-radius:10px;background:#faefda;color:#7a4705;border:1px solid #ecd3a3}
+.unlock-banner[hidden]{display:none}
+.unlock-relock{font:inherit;font-size:14px;min-height:36px;padding:6px 14px;border-radius:8px;border:1px solid #7a4705;background:#fff;color:#7a4705;cursor:pointer}
+.unlock-relock:hover:not(:disabled){background:#fdf6e9}
+.unlock-relock:focus-visible{outline:2px solid #2c5aa0;outline-offset:2px}
+.unlock-relock:disabled{cursor:not-allowed;opacity:.6}
+.unlock-card{display:grid;gap:8px;padding:14px;border-radius:8px;background:#fffaf0;border:1px solid #ecd3a3;font-size:14px}
+.unlock-card h3{margin:0;font-size:15px;color:#7a4705}
+.unlock-card p{margin:0}
+.unlock-card ul{margin:0;padding-left:20px;display:grid;gap:4px}
+.unlock-card .action:not(:disabled){border-color:#2c5aa0}
 .view{display:grid;gap:18px}
 .log-head{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
 .log-filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -362,6 +389,8 @@ ${APP_FILTER_JS}
       tier.appendChild(tierPill(app));
       tier.appendChild(document.createTextNode(" "));
       tier.appendChild(el("span", "source", TEXT.sources[app.source]));
+      var tag = unlockTag(app);
+      if (tag !== null) tier.appendChild(tag);
       row.appendChild(tier);
       row.appendChild(el("td", "", TEXT.alwaysAllow[app.alwaysAllow]));
       row.appendChild(el("td", "last", formatTime(app.lastUsedAt)));
@@ -394,6 +423,7 @@ ${APP_FILTER_JS}
       if (candidate.key === state.picked) app = candidate;
     });
     while (holder.firstChild) holder.removeChild(holder.firstChild);
+    renderBanner();
     document.getElementById("pick-hint").hidden = app !== null;
     holder.hidden = app === null;
     if (app === null) return;
@@ -407,13 +437,16 @@ ${APP_FILTER_JS}
     tierLine.appendChild(document.createTextNode(" "));
     tierLine.appendChild(el("span", "source", TEXT.sources[app.source]));
     status.appendChild(tierLine);
-    status.appendChild(el("div", "", fill(TEXT.alwaysAllowLine, { value: TEXT.alwaysAllow[app.alwaysAllow] })));
+    // Terminal-unlock ticket 03: an unlocked app is asked about each time; it has no always allow to offer.
+    status.appendChild(el("div", "", app.unlock === "in_force" ? TEXT.unlock.alwaysAllowLine : fill(TEXT.alwaysAllowLine, { value: TEXT.alwaysAllow[app.alwaysAllow] })));
     holder.appendChild(status);
+    // An app of the unlockable list has its risk card (version B) instead of the tightening buttons.
+    if (app.unlock) holder.appendChild(renderUnlock(app));
     var why = el("div", "why");
     why.appendChild(el("strong", "", TEXT.whyHeading));
     why.appendChild(el("span", "", app.why));
     holder.appendChild(why);
-    holder.appendChild(renderActions(app));
+    if (!app.unlock) holder.appendChild(renderActions(app));
     if (state.notice !== null && state.notice.key === app.key) {
       var tone = state.notice.tone || (state.notice.ok ? "ok" : "error");
       var notice = el("p", tone === "ok" ? "notice" : "notice notice-" + tone, state.notice.text);
@@ -498,6 +531,84 @@ ${APP_FILTER_JS}
     return box;
   }
 
+  // Terminal-unlock ticket 03 (version B of ticket 02): an app of the unlockable list says so in the
+  // list (Can be unlocked / Unlocked) and has a risk card: still blocked, it lists what the AI could
+  // do and offers Unlock (the server only opens the native confirm window); while that window is
+  // open it waits for it; unlocked, it says when and offers Lock again (at once, no window).
+  var U = TEXT.unlock;
+
+  function unlockTag(app) {
+    if (app.unlock === "in_force") return el("span", "unlock-tag", U.tagUnlocked);
+    if (app.unlock === "available") return el("span", "unlock-tag", U.tagAvailable);
+    return null;
+  }
+
+  function unlockAction(app) {
+    if (app.unlock === "in_force") return { id: "relock", label: U.relock, hint: U.relockHint, route: "/api/relock", body: { key: app.key }, disabled: false };
+    return { id: "unlock", kind: "unlock", label: U.unlock, hint: U.unlockHint, route: "/api/unlock", body: { key: app.key }, disabled: false };
+  }
+
+  function renderUnlock(app) {
+    var card = el("section", "unlock-card");
+    var action = unlockAction(app);
+    var confirming = state.confirm !== null && state.confirm.key === app.key && state.confirm.kind === "unlock";
+    if (app.unlock === "in_force") {
+      card.appendChild(el("h3", "", fill(U.unlockedTitle, { time: formatTime(app.unlockedAt) })));
+      card.appendChild(el("p", "", U.unlockedText));
+    } else if (confirming) {
+      card.appendChild(el("h3", "", U.confirmingTitle));
+      card.appendChild(el("p", "", U.confirmingText));
+    } else {
+      card.appendChild(el("h3", "", U.availableTitle));
+      card.appendChild(el("p", "", U.availableText));
+      var risks = el("ul");
+      U.risks.forEach(function (risk) {
+        risks.appendChild(el("li", "", risk));
+      });
+      card.appendChild(risks);
+    }
+    var button = el("button", "action");
+    button.type = "button";
+    button.setAttribute("data-action", action.id);
+    button.disabled = state.busy || state.confirm !== null;
+    button.appendChild(el("span", "action-label", action.label));
+    var hint = el("span", "action-hint", confirming ? U.confirmingHint : state.busy || state.confirm !== null ? TEXT.actions.working : action.hint);
+    hint.id = "hint-" + action.id;
+    button.setAttribute("aria-describedby", hint.id);
+    button.appendChild(hint);
+    button.addEventListener("click", function () {
+      act(app, action);
+    });
+    card.appendChild(button);
+    return card;
+  }
+
+  // The banner at the top of the App tab while an app is unlocked; its Lock again picks that app and locks it.
+  function renderBanner() {
+    var unlocked = null;
+    state.apps.forEach(function (app) {
+      if (unlocked === null && app.unlock === "in_force") unlocked = app;
+    });
+    var banner = document.getElementById("unlock-banner");
+    banner.hidden = unlocked === null;
+    if (unlocked === null) return;
+    document.getElementById("unlock-banner-text").textContent = fill(U.banner, { name: unlocked.name });
+    var button = document.getElementById("unlock-banner-relock");
+    button.disabled = state.busy || state.confirm !== null || state.stopped;
+    button.setAttribute("data-key", unlocked.key);
+  }
+
+  document.getElementById("unlock-banner-relock").addEventListener("click", function (event) {
+    var key = event.currentTarget.getAttribute("data-key");
+    var app = null;
+    state.apps.forEach(function (candidate) {
+      if (candidate.key === key) app = candidate;
+    });
+    if (app === null || app.unlock !== "in_force" || state.busy) return;
+    pick(app.key);
+    act(app, unlockAction(app));
+  });
+
   function act(app, action) {
     if (state.busy || action.disabled || state.stopped) return;
     state.busy = true;
@@ -516,7 +627,7 @@ ${APP_FILTER_JS}
           var ok = response.ok && data !== null && data.ok === true;
           // Ticket 115: the server opened the confirm window (202); the page waits for its answer.
           if (ok && response.status === 202 && data.pending === true && typeof data.id === "string") {
-            state.confirm = { id: data.id, key: app.key };
+            state.confirm = { id: data.id, key: app.key, kind: action.kind === "unlock" ? "unlock" : "restore" };
             state.notice = { key: app.key, tone: "info", text: typeof data.message === "string" ? data.message : TEXT.actions.confirming };
             keepView(renderSelected);
             return waitConfirm(app.key);
@@ -551,7 +662,9 @@ ${APP_FILTER_JS}
       }
       function ask() {
         if (state.stopped || state.confirm === null) return finish("error", null);
-        getJson("/api/restore?id=" + encodeURIComponent(state.confirm.id)).then(function (data) {
+        // Terminal-unlock ticket 03: an unlock's confirm is asked about on its own route.
+        var route = state.confirm.kind === "unlock" ? "/api/unlock?id=" : "/api/restore?id=";
+        getJson(route + encodeURIComponent(state.confirm.id)).then(function (data) {
           if (data.state === "pending") {
             setTimeout(ask, CONFIRM_POLL_MS);
             return;
@@ -576,7 +689,7 @@ ${APP_FILTER_JS}
   function resumeConfirm(open) {
     if (state.busy || state.confirm !== null || state.stopped) return;
     state.busy = true;
-    state.confirm = { id: open.id, key: open.key };
+    state.confirm = { id: open.id, key: open.key, kind: open.kind === "unlock" ? "unlock" : "restore" };
     if (state.picked === null) state.picked = open.key;
     state.notice = { key: open.key, tone: "info", text: typeof open.message === "string" ? open.message : TEXT.actions.confirming };
     keepView(function () {
@@ -632,7 +745,8 @@ ${APP_FILTER_JS}
     else if (focusFilter !== null) target = document.querySelector('#filters [data-filter="' + focusFilter + '"]');
     else if (focusAction !== null) {
       target = document.querySelector('#selected [data-action="' + focusAction + '"]');
-      if (target && target.disabled && !state.busy) target = document.getElementById("notice");
+      // Terminal-unlock ticket 03: Unlock and Lock again swap places, so a done one hands the focus to the result line too.
+      if ((target === null || target.disabled) && !state.busy) target = document.getElementById("notice");
     }
     if (target && !target.disabled) target.focus({ preventScroll: true });
   }

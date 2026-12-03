@@ -1,14 +1,17 @@
+mod ancestors;
 mod apps;
 mod ask;
 mod capture;
 mod clipboard;
 mod dpi;
 mod esc;
+mod floor;
 mod grants;
 mod identity;
 mod idle;
 mod input;
 mod launch;
+mod nudge;
 mod overlay;
 mod popups;
 mod protocol;
@@ -33,6 +36,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--build-id") {
         println!("{BUILD_ID}");
         return;
+    }
+    // Ticket 163: the short-lived child a background action starts for its zero mouse move.
+    if std::env::args().nth(1).as_deref() == Some(nudge::CHILD_FLAG) {
+        std::process::exit(nudge::child_main());
     }
     // Open-source ticket 03: the server's UI language (`--lang en|zh-TW`); the helper never detects it, and without one its texts are English.
     strings::set_from_args(std::env::args().skip(1));
@@ -105,8 +112,11 @@ fn main() {
 /// `find_in_ui_tree` (reference-gaps G2); 13 `get_ui_tree`'s `max_depth` and `interactive_only`
 /// (reference-gaps G3); 14 `get_ui_tree`'s `root_element_index` and `tree_id` (reference-gaps G3); 15
 /// `read_text` (reference-gaps G4); 16 `read_text`'s `offset` (reference-gaps G4); 17 `scroll`'s
-/// `delivery_mode` (reference-gaps G5).
-const PROTOCOL_VERSION: &str = "17";
+/// `delivery_mode` (reference-gaps G5); 18 `grant_mac`'s kinds `unlock` and `unlock_file` (terminal-unlock
+/// ticket 01) and `confirm_change`'s kind `unlock` with its `message` (terminal-unlock ticket 03); 19
+/// `process_ancestors` (terminal-unlock ticket 05); 20 `unlock_floor`, and `grant_mac`'s kinds `unlock` and
+/// `unlock_file` signed with their kind (terminal-unlock review fixes).
+const PROTOCOL_VERSION: &str = "20";
 
 /// Methods that send input. While stopped they are answered `interrupted` without running.
 /// `click` covers a click on an element too (ticket 62); `set_value` and `element_action` are the
@@ -193,6 +203,16 @@ fn dispatch(request: Request) -> protocol::Response {
             Ok(result) => ok(request.id, result),
             Err((code, message)) => err(request.id, &code, message),
         },
+        // Terminal-unlock ticket 05: a process and the processes it runs under, for the server's check of the terminal its client runs in.
+        "process_ancestors" => match ancestors::process_ancestors(&request.params) {
+            Ok(result) => ok(request.id, result),
+            Err((code, message)) => err(request.id, &code, message),
+        },
+        // Terminal-unlock review fix: the registry floor of unlocks.json's generation, which a file-only writer cannot roll back.
+        "unlock_floor" => match floor::unlock_floor(&request.params) {
+            Ok(result) => ok(request.id, result),
+            Err((code, message)) => err(request.id, &code, message),
+        },
         "process_info" => match windows_list::process_info(&request.params) {
             Ok(result) => ok(request.id, result),
             Err((code, message)) => err(request.id, &code, message),
@@ -272,6 +292,9 @@ fn dispatch(request: Request) -> protocol::Response {
         // Test builds only (ticket 150): how many restores had their first call refused so far.
         #[cfg(debug_assertions)]
         "debug_refused_restores" => ok(request.id, restore::debug_refused_restores()),
+        // Test builds only (ticket 163): how many background nudge children were started and sent.
+        #[cfg(debug_assertions)]
+        "debug_nudges" => ok(request.id, nudge::debug_nudges()),
         // Test builds only (ticket 143): the overlay is left out of screen capture no more, so a
         // test's screen capture shows the border as the user sees it.
         #[cfg(debug_assertions)]

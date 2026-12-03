@@ -141,7 +141,7 @@ test("ticket 142: an explicit background is background_unavailable (tool_needs_f
       assert.equal(result.isError, true, entry.action);
       assert.equal(code(result), "background_unavailable", `${entry.action}: ${textContent(result)}`);
       assert.ok(textContent(result).includes(RETRY), textContent(result));
-      assert.deepEqual(result.structuredContent, { reason: "tool_needs_foreground", recommended: "foreground" }, entry.action);
+      assert.deepEqual(result.structuredContent, { reason: "tool_needs_foreground", recommended: "foreground", sent: false, outcome: "not_performed" }, entry.action);
       assert.deepEqual(await methodsAfterShot(harness), [], `${entry.action}: the helper received a request after the screenshot`);
       assert.equal(harness.elicitations.length, asked, `${entry.action}: no approval question`);
     } finally {
@@ -234,7 +234,7 @@ test("ticket 142: a batch mixing a background click, foreground steps and a refu
     assert.equal(lines[1], "stopped at step 3 of 4: background_unavailable");
     assert.equal(lines[2], "[1] click: ok Clicked left 1 time(s) at window pixel (5, 5).");
     assert.equal(lines[3], "[2] type_text: ok Typed text into the target window.");
-    assert.match(lines[4] ?? "", /^\[3\] press_key: background_unavailable \(sent: false\) /);
+    assert.match(lines[4] ?? "", /^\[3\] press_key: background_unavailable \(sent: false, outcome: not_performed\) /);
     assert.ok((lines[4] ?? "").includes(RETRY), lines[4]);
     assert.equal(lines[5], "[4] type_text: not run");
     const sent = ((await harness.requests()) as { method?: string }[]).slice(before).map((entry) => entry.method);

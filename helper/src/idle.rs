@@ -80,7 +80,7 @@ const X2: u8 = 16;
 /// The button a physical low-level mouse event presses (`true`) or releases (`false`), as a bit of
 /// `BUTTONS`; `None` for an injected event or one that is no button change (a move, the wheel).
 pub(crate) fn physical_button(message: u32, mouse_data: u32, flags: u32) -> Option<(u8, bool)> {
-    if flags & LLMHF_INJECTED != 0 {
+    if !is_physical_mouse(flags) {
         return None;
     }
     let x_button = || match mouse_data >> 16 {
@@ -105,6 +105,8 @@ pub(crate) fn physical_button(message: u32, mouse_data: u32, flags: u32) -> Opti
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// When the last physical key event was, in ms since `EPOCH` plus 1; 0 when none was seen.
 static LAST_KEY: AtomicU64 = AtomicU64::new(0);
+/// When the last physical mouse event (a move, the wheel or a button) was, on the clock of `LAST_KEY`.
+static LAST_MOUSE: AtomicU64 = AtomicU64::new(0);
 /// The physical mouse buttons held, as the mouse hook saw them pressed and released.
 static BUTTONS: AtomicU8 = AtomicU8::new(0);
 /// Test builds only (`debug_user_input`): the user types until then (the clock of `LAST_KEY`).
@@ -113,8 +115,13 @@ static DEBUG_TYPING_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Test builds only (`debug_user_input`): the user holds a mouse button until then.
 #[cfg(debug_assertions)]
 static DEBUG_HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Test builds only (`debug_user_input`): when the test last said the user acted.
+#[cfg(debug_assertions)]
+static DEBUG_ACTED_AT: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> u64 {
+/// The clock of this module's times, which `nudge` shares: ms since `EPOCH`, plus 1, so 0 can
+/// stand for never.
+pub(crate) fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
@@ -133,7 +140,15 @@ pub(crate) fn on_key(flags: u32) {
     }
 }
 
+/// A low-level mouse event the user made, not one injected.
+pub(crate) fn is_physical_mouse(flags: u32) -> bool {
+    flags & LLMHF_INJECTED == 0
+}
+
 fn on_mouse(message: u32, mouse_data: u32, flags: u32) {
+    if is_physical_mouse(flags) {
+        LAST_MOUSE.store(now_ms(), Ordering::SeqCst);
+    }
     match physical_button(message, mouse_data, flags) {
         Some((button, true)) => {
             BUTTONS.fetch_or(button, Ordering::SeqCst);
@@ -178,6 +193,23 @@ fn user_input() -> UserInput {
         mouse_held |= now < DEBUG_HELD_UNTIL.load(Ordering::SeqCst);
     }
     UserInput { since_key: (last_key != 0).then(|| Duration::from_millis(now.saturating_sub(last_key))), mouse_held }
+}
+
+/// Ticket 163: when the user last gave physical input, a key or any mouse event, on `now_ms`'s
+/// clock (0: none seen). Seen only while the hooks are in place (`esc::session_start`); in test
+/// builds the input `debug_user_input` marks counts too.
+pub(crate) fn last_physical_input() -> u64 {
+    #[allow(unused_mut)]
+    let mut last = LAST_KEY.load(Ordering::SeqCst).max(LAST_MOUSE.load(Ordering::SeqCst));
+    #[cfg(debug_assertions)]
+    {
+        let typing_until = DEBUG_TYPING_UNTIL.load(Ordering::SeqCst);
+        if typing_until != 0 {
+            last = last.max(typing_until.min(now_ms()));
+        }
+        last = last.max(DEBUG_ACTED_AT.load(Ordering::SeqCst));
+    }
+    last
 }
 
 /// How long a background action waited for the user (`waited_for_idle_ms`), and whether it went
@@ -230,6 +262,7 @@ pub fn debug_user_input(params: &serde_json::Value) -> Result<serde_json::Value,
         return Err(("invalid_params".to_string(), "typing_ms or mouse_held_ms is required.".to_string()));
     }
     let now = now_ms();
+    DEBUG_ACTED_AT.store(now, Ordering::SeqCst);
     if let Some(typing) = typing {
         DEBUG_TYPING_UNTIL.store(now + typing, Ordering::SeqCst);
     }
@@ -297,5 +330,12 @@ mod tests {
         assert_eq!(physical_button(WM_LBUTTONUP, 0, LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED), None);
         assert_eq!(physical_button(WM_MOUSEMOVE, 0, 0), None);
         assert_eq!(physical_button(WM_MOUSEWHEEL, 120 << 16, 0), None);
+    }
+
+    #[test]
+    fn injected_mouse_events_do_not_count_as_the_users_input() {
+        assert!(is_physical_mouse(0));
+        assert!(!is_physical_mouse(LLMHF_INJECTED));
+        assert!(!is_physical_mouse(LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED));
     }
 }

@@ -88,11 +88,17 @@ fn ensure_focus_stays_off_password(typed: usize, total: usize) -> Result<(), Fai
     if !crate::uia::focus_is_password(std::time::Instant::now() + crate::uia::PASSWORD_CHECK_LIMIT) {
         return Ok(());
     }
+    Err(typing_stopped_in_password_field(typed, total))
+}
+
+/// `password_field` for typing that stopped after `typed` of `total` characters (`typed` is at
+/// least 1): marked as sent and partial (`Failure::with_progress`).
+fn typing_stopped_in_password_field(typed: usize, total: usize) -> Failure {
     let message = format!(
         "The keyboard focus moved into a password field after character {typed} of {total}, so typing stopped: {typed} of {total} characters were typed and the remaining {} were not sent. Deskpass never enters passwords. Ask the user to type it themselves.",
         total - typed
     );
-    Err(Failure::from(("password_field".to_string(), message)).with_input_sent(true))
+    Failure::from(("password_field".to_string(), message)).with_progress(typed as u64)
 }
 
 /// Ticket 92: whether the key combination `keys` (pressed together, as `press_key` takes them)
@@ -116,10 +122,12 @@ fn sends_content(keys: &[VIRTUAL_KEY]) -> bool {
 }
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+// Ticket 163: every SendInput is recorded as the helper's injected input.
+use crate::nudge::send_input;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, LoadKeyboardLayoutW, SendInput, UnloadKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, LoadKeyboardLayoutW, UnloadKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, KLF_NOTELLSHELL, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE, MOUSEEVENTF_WHEEL,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
@@ -448,7 +456,8 @@ unsafe fn still_target(hwnd: HWND) -> bool {
 }
 
 /// `input_failed` for a target that closed or lost the foreground before the last `unit` of the
-/// `action` was sent: `done` of `total` were sent, the rest were not.
+/// `action` was sent: `done` of `total` were sent, the rest were not. Marked by what was sent
+/// (`Failure::with_progress`): not sent when `done` is 0, else sent and partial.
 unsafe fn lost_partway(hwnd: HWND, action: &str, unit: &str, done: u64, total: u64) -> Failure {
     let what = if target_closed(hwnd) { "closed" } else { "lost the foreground" };
     let message = if done == 0 {
@@ -456,7 +465,7 @@ unsafe fn lost_partway(hwnd: HWND, action: &str, unit: &str, done: u64, total: u
     } else {
         format!("The target window {what} after {unit} {done} of {total}; the remaining {} were not sent.", total - done)
     };
-    ("input_failed".to_string(), message).into()
+    Failure::from(("input_failed".to_string(), message)).with_progress(done)
 }
 
 /// The success result of an input whose every event was sent while the target held the
@@ -704,7 +713,8 @@ pub fn drag(params: &Value) -> Result<Value, Failure> {
 
 /// `input_failed` for a drag whose target closed or lost the foreground before the button went
 /// down (`None`), or after `done` of `moves` moves; a pressed button is released where the
-/// pointer is either way.
+/// pointer is either way. Not sent before the button went down; sent and partial after it
+/// (`Failure::with_progress`).
 unsafe fn lost_during_drag(hwnd: HWND, progress: Option<(usize, usize)>) -> Failure {
     let what = if target_closed(hwnd) { "closed" } else { "lost the foreground" };
     let message = match progress {
@@ -714,7 +724,9 @@ unsafe fn lost_during_drag(hwnd: HWND, progress: Option<(usize, usize)>) -> Fail
         ),
         Some(_) => format!("The target window {what} during the drag, before the button was released at its end; the button was released there anyway."),
     };
-    ("input_failed".to_string(), message).into()
+    // The press is the first unit of the drag; each move after it one more.
+    let sent = progress.map_or(0, |(done, _)| done as u64 + 1);
+    Failure::from(("input_failed".to_string(), message)).with_progress(sent)
 }
 
 /// The left button pressed by a drag; released at the last pointer position when dropped.
@@ -814,15 +826,16 @@ pub fn type_text(params: &Value) -> Result<Value, Failure> {
                 other => return Err(other.into()),
             };
             // Every character before this one was confirmed read.
-            return Err((
+            return Err(Failure::from((
                 "input_failed".to_string(),
                 format!(
                     "The target window did not read character {next} of {total} {limit}; {typed} of {total} characters were typed. Character {next} was sent but not confirmed read, and the remaining {} were not sent.",
                     total - typed - 1,
                     next = typed + 1,
                 ),
-            )
-                .into());
+            ))
+            // The unread character was sent too (`Failure::with_progress`).
+            .with_progress(typed as u64 + 1));
         }
         queue.finish();
         drop(queue);
@@ -832,16 +845,18 @@ pub fn type_text(params: &Value) -> Result<Value, Failure> {
     }
 }
 
+/// `input_failed` for typing out of time after `typed` of `total` characters: not sent when `typed`
+/// is 0, else sent and partial (`Failure::with_progress`).
 fn typing_budget_spent(typed: usize, total: usize) -> Failure {
-    (
+    Failure::from((
         "input_failed".to_string(),
         format!(
             "Typed {typed} of {total} characters before the {}-second limit for one call; the remaining {} were not sent. Send them with another type_text call.",
             TYPE_TEXT_BUDGET.as_secs(),
             total - typed
         ),
-    )
-        .into()
+    ))
+    .with_progress(typed as u64)
 }
 
 /// Ticket 44: `type_text` for a target whose keys another process's window reads (`input`, the
@@ -902,14 +917,14 @@ pub(crate) unsafe fn type_unconfirmed(hwnd: HWND, input: HWND, text: &str, start
                 other => return Err(other.into()),
             };
             let sent = typed + 1;
-            return Err((
+            return Err(Failure::from((
                 "input_failed".to_string(),
                 format!(
                     "The app in the target window did not respond {limit} after character {sent} of {total} was sent; {sent} of {total} characters were sent, without confirmation that the app read them, and the remaining {} were not sent.",
                     total - sent
                 ),
-            )
-                .into());
+            ))
+            .with_progress(sent as u64));
         }
         if may_move_focus(character) {
             ensure_focus_stays_off_password(typed + 1, total)?;
@@ -982,7 +997,9 @@ fn unanswered_key_press(unread: Unread, pressed: usize, total: usize) -> Failure
             total - pressed
         )
     };
-    ("input_failed".to_string(), message).into()
+    let failure = Failure::from(("input_failed".to_string(), message));
+    // Every key pressed: all of it was sent, with no confirmed read (no mark, so the outcome is unknown).
+    if pressed == total { failure } else { failure.with_progress(pressed as u64) }
 }
 
 /// The success result of `type_unconfirmed` and `press_unconfirmed` (ticket 44): two more sent
@@ -1056,26 +1073,19 @@ unsafe fn target_closed(hwnd: HWND) -> bool {
 /// window that took the foreground; once it lost the foreground, to that window's app. `input` is
 /// the target's `keyboard_window`.
 unsafe fn ensure_typing_target(hwnd: HWND, input: HWND, typed: usize, total: usize) -> Result<(), Failure> {
+    // Each failure is marked by how many characters went out first (`Failure::with_progress`).
+    let stopped = |message: String| Failure::from(("input_failed".to_string(), message)).with_progress(typed as u64);
     if target_closed(hwnd) {
-        return Err((
-            "input_failed".to_string(),
-            format!("The target window closed after character {typed} of {total}; the remaining {} were not sent.", total - typed),
-        )
-            .into());
+        return Err(stopped(format!("The target window closed after character {typed} of {total}; the remaining {} were not sent.", total - typed)));
     }
     if !in_front(hwnd) {
-        return Err((
-            "input_failed".to_string(),
-            format!("The target window lost the foreground after character {typed} of {total}; the remaining {} were not sent.", total - typed),
-        )
-            .into());
+        return Err(stopped(format!("The target window lost the foreground after character {typed} of {total}; the remaining {} were not sent.", total - typed)));
     }
     if input_left_target(hwnd, input) {
-        return Err((
-            "input_failed".to_string(),
-            format!("The app inside the target window stopped taking its keyboard input after character {typed} of {total}; the remaining {} were not sent.", total - typed),
-        )
-            .into());
+        return Err(stopped(format!(
+            "The app inside the target window stopped taking its keyboard input after character {typed} of {total}; the remaining {} were not sent.",
+            total - typed
+        )));
     }
     Ok(())
 }
@@ -2224,10 +2234,10 @@ unsafe fn tap_alt() {
     }
     let events = alt_tap_events();
     let inputs: Vec<INPUT> = events.iter().map(|(key, up)| key_input(*key, *up)).collect();
-    let taken = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize;
+    let taken = send_input(&inputs, std::mem::size_of::<INPUT>() as i32) as usize;
     let up: Vec<INPUT> = left_down(&events, taken).iter().map(|key| key_input(*key, true)).collect();
     if !up.is_empty() {
-        let (released, attempts) = retry_release(|| SendInput(&up, std::mem::size_of::<INPUT>() as i32) as usize == up.len());
+        let (released, attempts) = retry_release(|| send_input(&up, std::mem::size_of::<INPUT>() as i32) as usize == up.len());
         if !released {
             eprintln!("alt tap: releasing {} key(s) did not take after {attempts} attempts; they may still be down", up.len());
         }
@@ -2444,7 +2454,7 @@ unsafe fn send_wheel(x: i32, y: i32, flags: windows::Win32::UI::Input::KeyboardA
             },
         },
     };
-    if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 0 { Err("SendInput failed.".to_string()) } else { Ok(()) }
+    if send_input(&[input], std::mem::size_of::<INPUT>() as i32) == 0 { Err("SendInput failed.".to_string()) } else { Ok(()) }
 }
 
 fn absolute_point(x: i32, y: i32) -> (i32, i32) {
@@ -2479,7 +2489,7 @@ unsafe fn send_mouse(x: i32, y: i32, flags: windows::Win32::UI::Input::KeyboardA
             },
         },
     };
-    let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    let sent = send_input(&[input], std::mem::size_of::<INPUT>() as i32);
     if sent == 0 { Err("SendInput failed.".to_string()) } else { Ok(()) }
 }
 
@@ -2523,7 +2533,7 @@ impl Key {
     /// Sends the key's events in one SendInput; false unless every one of them was taken.
     unsafe fn send(self) -> bool {
         let inputs = self.inputs();
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len()
+        send_input(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len()
     }
 }
 
@@ -3065,14 +3075,14 @@ impl HeldKeys {
     unsafe fn press(keys: &[VIRTUAL_KEY]) -> Self {
         let down: Vec<INPUT> = keys.iter().map(|key| key_input(*key, false)).collect();
         if !down.is_empty() {
-            let _ = SendInput(&down, std::mem::size_of::<INPUT>() as i32);
+            let _ = send_input(&down, std::mem::size_of::<INPUT>() as i32);
         }
         Self { keys: keys.to_vec() }
     }
 
     /// Presses one more key; false when SendInput did not take it (then it is not released).
     unsafe fn press_one(&mut self, key: VIRTUAL_KEY) -> bool {
-        if SendInput(&[key_input(key, false)], std::mem::size_of::<INPUT>() as i32) != 1 {
+        if send_input(&[key_input(key, false)], std::mem::size_of::<INPUT>() as i32) != 1 {
             return false;
         }
         self.keys.push(key);
@@ -3091,7 +3101,7 @@ impl Drop for HeldKeys {
             return;
         }
         let up: Vec<INPUT> = self.keys.iter().rev().map(|key| key_input(*key, true)).collect();
-        let (released, attempts) = retry_release(|| unsafe { SendInput(&up, std::mem::size_of::<INPUT>() as i32) as usize == up.len() });
+        let (released, attempts) = retry_release(|| unsafe { send_input(&up, std::mem::size_of::<INPUT>() as i32) as usize == up.len() });
         if !released {
             eprintln!("held keys: releasing {:?} did not take after {attempts} attempts; they may still be down", self.keys);
         }
@@ -3228,6 +3238,40 @@ mod tests {
             assert!(!key_flags(key, false).contains(KEYEVENTF_KEYUP), "{key:?} press has KEYEVENTF_KEYUP");
             assert!(key_flags(key, true).contains(KEYEVENTF_KEYUP), "{key:?} release lacks KEYEVENTF_KEYUP");
         }
+    }
+
+    /// Action-id ticket 01: `(input_sent, input_partial)` as a failure marks them.
+    fn marks(failure: &Failure) -> (Option<bool>, Option<bool>) {
+        let flag = |name: &str| failure.data.as_ref().and_then(|data| data.get(name)).and_then(|value| value.as_bool());
+        (flag("input_sent"), flag("input_partial"))
+    }
+
+    #[test]
+    fn typing_cut_short_is_not_sent_before_the_first_character_and_partial_after_it() {
+        assert_eq!(marks(&typing_budget_spent(0, 5)), (Some(false), None));
+        assert_eq!(marks(&typing_budget_spent(2, 5)), (Some(true), Some(true)));
+        assert_eq!(marks(&typing_stopped_in_password_field(4, 10)), (Some(true), Some(true)));
+        assert_eq!(typing_stopped_in_password_field(4, 10).code, "password_field");
+    }
+
+    #[test]
+    fn a_pointer_input_that_lost_its_target_is_partial_once_a_unit_went_out() {
+        // A window handle that is none: the target counts as closed, which is all `lost_partway` reads of it.
+        let nothing = HWND(std::ptr::null_mut());
+        unsafe {
+            assert_eq!(marks(&lost_partway(nothing, "click", "click", 0, 2)), (Some(false), None));
+            assert_eq!(marks(&lost_partway(nothing, "scroll", "wheel notch", 3, 10)), (Some(true), Some(true)));
+            assert_eq!(marks(&lost_during_drag(nothing, None)), (Some(false), None));
+            assert_eq!(marks(&lost_during_drag(nothing, Some((0, 5)))), (Some(true), Some(true)));
+        }
+    }
+
+    #[test]
+    fn keys_an_app_did_not_answer_are_not_sent_partial_or_all_sent_without_a_confirmed_read() {
+        assert_eq!(marks(&unanswered_key_press(Unread::Stalled, 0, 3)), (Some(false), None));
+        assert_eq!(marks(&unanswered_key_press(Unread::Stalled, 1, 3)), (Some(true), Some(true)));
+        // Every key was pressed and released: all of it was sent, and whether it did anything is not known.
+        assert_eq!(marks(&unanswered_key_press(Unread::Stalled, 3, 3)), (None, None));
     }
 
     /// Windows turns a `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinate back into the

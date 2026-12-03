@@ -71,6 +71,36 @@ fn the_canonical_text_is_pinned_down_to_its_escaping() {
     assert_eq!(macs, expected, "the helper's MACs are over the pinned texts");
 }
 
+/// Terminal-unlock ticket 01: unlocks.json's entry (`unlock`) and file (`unlock_file`) are signed
+/// under the same key, in the same canonical form, as test/unlocks.test.ts pins for the server's side;
+/// a kind with another kind's fields is refused.
+#[test]
+fn the_unlock_kinds_are_signed_over_their_pinned_canonical_texts() {
+    let dir = TempDir::new("unlock");
+    let key_path = dir.path().join("grants.key");
+    let mut helper = Helper::spawn(dir.path());
+    let answer = helper.mac(&[
+        json!({ "kind": "unlock", "fields": { "key": "package:microsoft.windowsterminal_8wekyb3d8bbwe", "created_at": "2026-12-01T00:00:00.000Z" } }),
+        json!({ "kind": "unlock_file", "fields": { "version": 1, "generation": 3, "unlock_macs": ["aa"] } }),
+    ]);
+    let macs = macs_of(&answer);
+    // Terminal-unlock review fix: the kind is part of the signed text, so an unlock MAC stands for nothing else.
+    let pinned_unlock = r#"{"created_at":"2026-12-01T00:00:00.000Z","key":"package:microsoft.windowsterminal_8wekyb3d8bbwe","kind":"unlock"}"#;
+    let pinned_file = r#"{"generation":3,"kind":"unlock_file","unlock_macs":["aa"],"version":1}"#;
+    let expected = unlocked_hmacs(&std::fs::read(&key_path).expect("grants.key"), &[pinned_unlock, pinned_file]);
+    assert_eq!(macs, expected, "the helper's MACs are over the pinned texts");
+    for params in [
+        json!({ "entries": [{ "kind": "unlock", "fields": { "key": "k", "tier": "high", "created_at": "t" } }] }),
+        json!({ "entries": [{ "kind": "unlock", "fields": { "key": "k", "created_at": 1 } }] }),
+        json!({ "entries": [{ "kind": "unlock_file", "fields": { "version": 1, "generation": 1, "grant_macs": [], "raised_macs": [] } }] }),
+        json!({ "entries": [{ "kind": "unlock_file", "fields": { "version": 1, "generation": -1, "unlock_macs": [] } }] }),
+        json!({ "entries": [{ "kind": "file", "fields": { "version": 1, "generation": 1, "unlock_macs": [] } }] }),
+    ] {
+        let refused = helper.request("grant_mac", params.clone());
+        assert_eq!(refused["error"]["code"], "invalid_params", "{params}: {refused}");
+    }
+}
+
 #[test]
 fn another_key_file_makes_the_old_macs_fail() {
     let first = TempDir::new("first");

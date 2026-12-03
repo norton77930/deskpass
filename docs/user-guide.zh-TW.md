@@ -12,6 +12,7 @@
 - [四種狀態與預設](#四種狀態與預設)
 - [怎麼打開設定網頁](#怎麼打開設定網頁)
 - [放寬限制為什麼要按確認視窗](#放寬限制為什麼要按確認視窗)
+- [解除與重新封鎖 Windows Terminal](#解除與重新封鎖-windows-terminal)
 - [背景操作](#背景操作)
 - [緊急停止](#緊急停止)
 - [未簽章的 helper 與 SHA-256](#未簽章的-helper-與-sha-256)
@@ -27,7 +28,7 @@ Deskpass 讓 AI(例如 Claude Code)操作你 Windows 電腦上的 App:看視窗�
 AI 不是想操作什麼就操作什麼:
 
 - 每個 App 第一次被操作之前,都會先跳出視窗問你,你按允許才會動。
-- 終端機、登錄編輯程式、工作管理員這類 App 一律不讓 AI 碰;瀏覽器、郵件這類 App 每次都要問你。
+- 終端機、登錄編輯程式、工作管理員這類 App 一律不讓 AI 碰(只有商店版 Windows Terminal 例外:你可以自己解除,見「解除與重新封鎖 Windows Terminal」);瀏覽器、郵件這類 App 每次都要問你。
 - AI 操作時,那個視窗外面會有一圈邊框,寫著「AI 正在操作 · 按 Ctrl+Alt+Esc 停止」。你隨時按鍵盤上的 **Ctrl+Alt+Esc**,AI 就停下來。AI 把視窗帶到前面操作的時候,單按 Esc 也可以(見「緊急停止」)。
 - AI 預設在背景操作 App:不搶走你的畫面和鍵盤,你可以一邊用電腦,一邊讓它在另一個 App 做事(見「背景操作」)。
 - 你可以在設定網頁上看到 AI 能操作哪些 App、它做過什麼,也可以把某個 App 封鎖起來。
@@ -44,8 +45,8 @@ Deskpass 不會記下你或 AI 輸入的文字、剪貼簿內容或截圖。
 
 步驟:
 
-1. 到 Deskpass 的 GitHub Releases 頁面(https://github.com/norton77930/deskpass/releases)下載 `deskpass-0.2.0.zip`(0.2.0 是版本號,新版的檔名會換成新的版本號)。建議先照「未簽章的 helper 與 SHA-256」核對雜湊值。然後在 zip 上按右鍵 →「全部解壓縮」,解壓縮到任何一個資料夾。
-2. 打開解壓縮出來的資料夾,確認裡面有 `install.ps1`、`uninstall.ps1`、`README.md`、`VERSION`、`deskpass-settings.vbs`、`package.json`,以及 `dist` 資料夾(裡面是 `index.js`、`deskpass-helper.exe`、`helper-build.json`)。整個安裝包只有十個左右的檔案,安裝幾秒就完成。
+1. 到 Deskpass 的 GitHub Releases 頁面(https://github.com/norton77930/deskpass/releases)下載 `deskpass-0.3.0.zip`(0.3.0 是版本號,新版的檔名會換成新的版本號)。建議先照「未簽章的 helper 與 SHA-256」核對雜湊值。然後在 zip 上按右鍵 →「全部解壓縮」,解壓縮到任何一個資料夾。
+2. 打開解壓縮出來的資料夾,確認裡面有 `install.ps1`、`uninstall.ps1`、`README.md`、`VERSION`、`deskpass-settings.vbs`、`package.json`,以及 `dist` 資料夾(裡面是 `index.js`、`deskpass-helper.exe`、`helper-build.json`),還有 `skills\deskpass` 資料夾(Deskpass 的 agent skill,見下面「Agent skill」)。整個安裝包只有 11 個檔案(`skills\deskpass` 裡有 2 個),安裝幾秒就完成。
 3. 在這個資料夾的網址列(上方顯示路徑的地方)點一下,輸入 `powershell` 按 Enter,會開出一個位置就在這個資料夾的 PowerShell 視窗。在裡面執行:
 
    ```powershell
@@ -63,6 +64,8 @@ Deskpass 不會記下你或 AI 輸入的文字、剪貼簿內容或截圖。
      ```
 
    - 不論有沒有找到 Claude Code,安裝腳本都會印出這台電腦上的 **MCP server 定義**(一段 JSON),並**複製到剪貼簿**,訊息是「上面的定義已複製到剪貼簿。…」。用其他 AI client 的人,把它貼到該 client 的設定裡,各 client 的位置見「各 MCP client 的設定方式」。剪貼簿寫不進去時只會警告,安裝不受影響,請自己複製畫面上印出的那一段。
+   - 「已為 Claude Code 安裝 Deskpass agent skill:…」表示 skill 已裝進 Claude Code;「找不到 Claude Code(沒有設定資料夾,PATH 上也沒有 claude),所以沒有為它安裝 agent skill。」或黃色的警告「…已存在,但不是 Deskpass 裝的,所以沒有動它。…」表示這一步跳過了,其餘的安裝不受影響。細節見下面「Agent skill」。
+   - 結尾有一行「給其他 AI client 用的 agent skill(複製這個資料夾到它的 skills 資料夾):…」印出安裝資料夾裡那一份 skill 的路徑。
 
 5. **重新啟動你的 AI client**(Claude Code、CodeBuddy、Cursor 等),它才會載入 Deskpass。
 
@@ -73,10 +76,21 @@ Deskpass 不會記下你或 AI 輸入的文字、剪貼簿內容或截圖。
 - 找得到 `claude` 時,在 Claude Code 註冊名為 `deskpass` 的 MCP server(對你所有的專案都有效)。
 - 印出並複製 MCP server 定義(給其他 AI client 用)。
 - 在開始功能表建立設定網頁的捷徑:繁中介面叫「Deskpass 設定」,英文介面叫「Deskpass Settings」。
+- 裝上 `deskpass` agent skill:安裝資料夾裡留一份,有 Claude Code 時再裝一份到它的設定資料夾(下面「Agent skill」)。
 
 你的設定和日誌放在另一個資料夾 `%LOCALAPPDATA%\deskpass`。之後拿到新版的 zip,照同樣步驟再執行一次 `install.ps1` 就是升級:程式會換成新版,設定和日誌不會動。升級後請重新啟動你的 AI client。
 
 解壓縮出來的資料夾在安裝完之後就可以刪掉。
+
+### Agent skill
+
+`deskpass` skill 是一份簡短的指引,教 AI 把 Deskpass 的工具用好:先讀 UI 樹再截圖、在背景對元素操作、把幾個步驟合成一批並等條件成立、用讀文字取代截圖、依錯誤碼恢復。它不改變任何工具的行為。安裝腳本會一併裝上它:
+
+- **放在哪裡。** 安裝資料夾 `%LOCALAPPDATA%\Programs\Deskpass\skills\deskpass` 一定會留一份,安裝結束時會印出它的路徑。有 Claude Code 時(它的設定資料夾存在,或 PATH 上找得到 `claude`),另一份放到 `<設定資料夾>\skills\deskpass`。設定資料夾是環境變數 `CLAUDE_CONFIG_DIR` 指定的資料夾(有設的話),否則是 `%USERPROFILE%\.claude`(也就是 `C:\Users\<你>\.claude`)。`CLAUDE_CONFIG_DIR` 必須是完整路徑(例如 `D:\claude-config`);相對路徑不會被採用,也不會改用預設值,這一步會跳過。
+- **升級。** Claude Code 那一份裡面有一個標記檔 `.deskpass-skill.json`(內容有 Deskpass 的版本號)。帶有這個標記的資料夾,下次執行 `install.ps1` 時會整個替換成新版,舊版多出來的檔案不會留下,所以 skill 一定和 server 同版本。安裝資料夾裡那一份也是每次安裝都整個替換。
+- **你自己建的資料夾。** 如果 `<設定資料夾>\skills\deskpass` 已經存在、但裡面沒有 Deskpass 標記(例如是你自己寫的 skill),或它是一個連到別處的連結(junction、符號連結),安裝腳本不會覆蓋它,也不會刪它:會顯示黃色警告,不為 Claude Code 安裝 skill,其餘的安裝照常完成。要裝上 skill,請把你的資料夾改名或移走,再執行一次 `install.ps1`。
+- **沒有 Claude Code。** 設定資料夾不存在、PATH 上也沒有 `claude` 時,安裝腳本跳過這一步,不算錯誤,但仍會印出安裝資料夾裡那一份的路徑。給 CodeBuddy、Cursor、Codex CLI 等其他 AI client 手動使用時,把這個資料夾(裡面是 `SKILL.md` 和 `references\errors.md`)複製到該 client 放 skill 的資料夾,做法依各 client 的說明;Deskpass 不會自動替它們安裝。解壓縮出來的安裝包裡也有同樣的檔案,在 `skills\deskpass`。
+- **這一步出錯不會擋住安裝。** 例如設定資料夾被鎖住、或路徑不能用,只會顯示警告,Deskpass 本身照常裝好。
 
 ## 介面語言
 
@@ -163,7 +177,7 @@ args = ["C:\\Users\\<you>\\AppData\\Local\\Programs\\Deskpass\\dist\\index.js"]
 
 其他任何 stdio MCP client 做法都一樣:指令 `node`、一個參數(`dist\index.js` 的完整路徑)、伺服器名稱隨你取。改完 client 的設定之後,請重新啟動那個 client。
 
-已知限制:不支援 MCP elicitation(client 內的詢問)的 client,會改用 Windows 的核准視窗問你。如果那個 client 的工具呼叫逾時比你回答視窗的時間短,即使你已經允許,呼叫也可能在 client 這邊失敗。這時先在視窗按允許,再請 AI 重試一次那個動作;你的允許會依照你的設定被記住。
+已知限制:不支援 MCP elicitation(client 內的詢問)的 client,會改用 Windows 的核准視窗問你。如果那個 client 的工具呼叫逾時比你回答視窗的時間短,client 可能在視窗還開著時就放棄這次呼叫。Deskpass 用兩種方式避免動作做兩次。client 若在送出任何輸入之前取消呼叫(MCP 取消),你按允許之後也什麼都不會送出,而且你的回答會被記住,重試時不會再問。AI 若用同一個 `action_id` 重送呼叫,Deskpass 會回傳第一次的結果,不會再做一次。Claude Code(以 2.1.334 確認過)在工具逾時時會送出取消,所以逾時之後才回答的核准不會送出任何輸入;`action_id` 重送則保護不會送出取消的 client。沒有帶 `action_id` 就重複的呼叫沒有這層保護。這時先在視窗按允許,再請 AI 重試一次那個動作;你的允許會依照你的設定被記住。
 
 實際在 client 裡測過的只有 Claude Code。CodeBuddy、Cursor、Claude Desktop、Codex CLI 的設定方式照各自的文件寫成,並用一個不支援 elicitation 的通用 stdio client 驗證過協定(會改用 Windows 核准視窗);沒有在那些 client 裡實際測過。ARM64 版 Windows 也沒有測過。
 
@@ -193,12 +207,12 @@ AI 第一次要操作某個 App(例如記事本)時,畫面上會跳出「Deskpas
 | 每次詢問 | 預設。AI 每次要操作都先跳視窗問你。 |
 | 永遠允許 | 你在詢問視窗按過,以後不問。只有已簽章的 App 能這樣設。 |
 | 高風險 | 每次都問,而且不能永遠允許。瀏覽器、郵件等預設在這。 |
-| 封鎖 | AI 完全不能操作,不會問你。終端機等預設在這。 |
+| 封鎖 | AI 完全不能操作,不會問你。終端機等預設在這。內建封鎖的 App 通常不能解除,只有商店版 Windows Terminal 可以由你解除(見「解除與重新封鎖 Windows Terminal」)。 |
 
 預設:每個 App 都要先問你。下面這些 App 一開始就有內建的等級(設定網頁稱為「內建」):
 
 - **內建封鎖**
-  - 終端機與命令列(能執行任何程式):命令提示字元、PowerShell、Windows Terminal(含商店版)、WSL、Git Bash 等。
+  - 終端機與命令列(能執行任何程式):命令提示字元、PowerShell、Windows Terminal(含商店版)、WSL、Git Bash 等。其中**商店版 Windows Terminal** 是唯一可以由你在設定網頁解除封鎖的 App(列表上有「可解除」標籤);Windows Terminal Preview、免安裝版與其他終端機一律維持封鎖。
   - Windows 管理工具(能修改登錄檔、管理電腦、結束執行中的程式):登錄編輯程式、管理主控台(mmc)、工作管理員。
   - UAC 同意視窗(能給予系統管理員權限)。
   - Windows 認證視窗(會輸入密碼與 PIN)。
@@ -210,7 +224,7 @@ AI 第一次要操作某個 App(例如記事本)時,畫面上會跳出「Deskpas
   - 密碼管理工具(存有你的密碼):1Password、Bitwarden、KeePass、KeePassXC、Dashlane、LastPass。
   - 郵件(能讀取並寄出你的郵件):Outlook(含新版)、Thunderbird、Windows 郵件。
 
-其他 App 都是一般 App,預設每次詢問。你可以把任何 App 設得比內建更嚴(例如把網銀或公司內部系統設為封鎖),但不能比內建更鬆:內建封鎖的 App 不能解除封鎖,內建高風險的 App 也不能永遠允許。
+其他 App 都是一般 App,預設每次詢問。你可以把任何 App 設得比內建更嚴(例如把網銀或公司內部系統設為封鎖),但不能比內建更鬆:內建高風險的 App 不能永遠允許;內建封鎖的 App 也不能解除封鎖,唯一的例外是商店版 Windows Terminal,它解除後是高風險,不是一般 App。
 
 以系統管理員身分執行的視窗,AI 一律不能操作。
 
@@ -230,7 +244,7 @@ AI 第一次要操作某個 App(例如記事本)時,畫面上會跳出「Deskpas
 - **App**:AI 能操作哪些 App。最上面說明四種狀態。表格的欄位是 App、風險等級(一般/高風險/封鎖,並寫出是預設、內建還是你設定的)、永遠允許(是/否/不適用)、AI 上次操作的時間。
   - 篩選:預設是「AI 操作過」(授權檔裡有永遠允許或你調高等級的 App,加上最近 7 天日誌裡出現過的 App;列表裡只有這些 App);另外有「你設定過」「封鎖」「高風險」,數字只算列出的 App。App 的名稱照開始功能表的名稱顯示。
   - 搜尋框:輸入名稱的一部分就能找到 App。
-  - 點表格裡的一個 App,下方會說明「為什麼是這個狀態」,並有這些按鈕:「設為高風險」「設為封鎖」「取消永遠允許」「恢復預設…」。
+  - 點表格裡的一個 App,下方會說明「為什麼是這個狀態」,並有這些按鈕:「設為高風險」「設為封鎖」「取消永遠允許」「恢復預設…」。商店版 Windows Terminal 只要有安裝就一律列在表格裡(AI 沒操作過它也一樣),它那一列有「可解除」標籤,按鈕是「解除封鎖…」或「重新封鎖」,見「解除與重新封鎖 Windows Terminal」。
   - 讓限制變嚴的按鈕(設為高風險、設為封鎖、取消永遠允許)按了**立刻生效**,AI 下一次操作前就會照新的設定。設為高風險或封鎖時,它的永遠允許會一併取消。AI 還沒操作過的 App 不在列表裡:預設每個 App 第一次都會先問你,想擋的 App 在第一次被問時拒絕,再到「AI 操作過」把它設為封鎖。
 - **日誌**:AI 做了什麼。可以看今天,或最近 7 天中有紀錄的日子,也可以只看某個 App。同一個 App 連續的操作合併成一組,每筆是一句話,例如哪個時間截圖、點擊、詢問核准,以及結果。你在設定網頁做的變更也會記在這裡。日誌不含輸入的文字或剪貼簿內容。
 
@@ -242,12 +256,89 @@ AI 可以操作瀏覽器,所以理論上也可能點到設定網頁。因此網�
 - 這個視窗 AI 看不到、也點不到,所以 AI 沒辦法替自己解除限制。
 - 如果不是你在設定網頁按的,請按「取消」。
 - 「恢復預設」只會回到預設或內建等級,不會比內建更鬆。網頁上也沒有「永遠允許」的按鈕,永遠允許只能在核准視窗按。
+- 唯一比內建更鬆的是商店版 Windows Terminal 的「解除封鎖…」,它也用同一個確認視窗(文字不同,列出風險),見下一節。
 
 這個視窗開著時,兩個停止鍵的作用是:
 
 - **Esc**:視窗有焦點時單按 Esc,等於按「取消」,視窗關閉、什麼都不改。Esc 不會讓這個視窗允許任何東西。
 - **Ctrl+Alt+Esc**:這個視窗本身不理會它。AI 正在操作時,Ctrl+Alt+Esc 照常停止 AI(見「緊急停止」),但那一下按鍵由 Deskpass 攔下,不會送到這個視窗,視窗仍然開著,沒有答案之前什麼都不會改。要關掉它,按「取消」(或 Esc)。
 - AI 正在以前景操作時單按 Esc,會同時停止 AI,並讓這個視窗取消。
+
+## 解除與重新封鎖 Windows Terminal
+
+終端機預設封鎖,因為 AI 能在裡面執行任何程式。但如果你要讓 AI 在真的終端機裡測試你的 agent,或在你錄製示範時替你在 Windows Terminal 裡的 Claude Code 打字下指令,可以自己解除**商店版 Windows Terminal** 的封鎖。這是唯一可以解除的 App:Windows Terminal Preview、免安裝版(或改名複製的 `WindowsTerminal.exe`)、`wt` 這個執行別名、命令提示字元、PowerShell、WSL、Git Bash 與其他內建封鎖的 App 都不受影響,一律維持封鎖。以系統管理員身分執行的 Windows Terminal 視窗也仍然不能操作。
+
+解除是放寬限制,所以和「恢復預設…」一樣,要在 Deskpass 的確認視窗按「允許」才會生效;AI 沒有任何工具或核准視窗能替自己解除。
+
+### 解除封鎖
+
+1. 打開設定網頁(見「怎麼打開設定網頁」),在 **App** 分頁找到 **Windows Terminal**。只要電腦上裝了商店版,它就一定列在表格裡,不必等 AI 操作過。它那一列的風險等級是「封鎖」「內建」,旁邊有「可解除」標籤。
+2. 點那一列。右邊會出現「這個 App 可以由你解除封鎖」的說明卡:「解除後它是高風險，AI 每次操作前都會問你。只要你允許：」,下面列出四項風險:
+   - AI 能在終端機裡執行任何程式
+   - AI 能替終端機裡的 Claude Code 等程式按下權限詢問
+   - 沒有 shell 工具的 AI client 也會因此能執行指令
+   - 終端機輸出裡的文字可能誘導 AI
+
+   「為什麼是這個狀態」寫著:「終端機：AI 能在裡面執行任何程式，所以內建為封鎖。這是唯一可以由你解除封鎖的 App，用來測試終端機裡的 agent 或錄製示範。」
+3. 按說明卡裡的 **「解除封鎖…」**(按鈕下的小字是「要在跳出的確認視窗按允許才會生效」)。網頁上的說明卡改成「等你在確認視窗回答」,寫著「Deskpass 跳出了確認視窗。按允許之前，什麼都不會改變；60 秒沒有回答就算取消。」,按鈕暫時不能按,小字是「請在確認視窗按允許」。
+4. 這時會跳出 Windows 視窗 **「Deskpass 確認」**,寫著:
+
+   > 設定網頁要求解除封鎖「Windows Terminal」
+   >
+   > 解除後它從「封鎖」變成「高風險」。AI 每次操作前仍會先問你，但只要你允許：
+   > • AI 能在終端機裡執行任何程式。
+   > • AI 能替終端機裡的 Claude Code 等程式按下權限詢問。
+   > • 沒有 shell 工具的 AI client 也會因此能執行指令。
+   > • 終端機輸出裡的文字可能誘導 AI 做你沒要求的事。
+   >
+   > 隨時可以在設定網頁按「重新封鎖」收回。如果你沒有在設定網頁按「解除封鎖」，請按「取消」。60 秒內沒有回答算取消。
+
+   這個視窗和「恢復預設…」的確認視窗一樣:預設按鈕是「取消」,「允許」在視窗出現後 0.7 秒內點了沒有作用,Esc、Alt+F4、關閉視窗與 60 秒沒有回答都算取消,AI 看不到也點不到它。**如果不是你剛在設定網頁按了「解除封鎖…」,請按「取消」。**
+5. 讀完警告,要解除就按 **「允許」**。網頁會顯示「已解除 Windows Terminal 的封鎖：它現在是高風險，AI 每次操作前都會問你。」,而且:
+   - 頁面最上方出現一條提醒:「Windows Terminal 已由你解除封鎖（高風險）。AI 每次操作前都會問你。」,右邊有「重新封鎖」按鈕。
+   - Windows Terminal 那一列的風險等級變成「高風險」「你解除封鎖」,標籤是「已解除」。
+   - 說明卡改成「你在 12/1 14:36 解除了封鎖」(時間是你解除的時間):「AI 每次操作前都會問你，沒有永遠允許。測完或錄完請按重新封鎖，AI 的下一個操作起就會被擋。」,永遠允許那一行寫「永遠允許：不提供，每次都會問你」。「設為高風險」「永遠允許」這類按鈕不適用於它。
+
+   按「取消」、關掉視窗或 60 秒沒有回答,網頁會說「已取消，沒有任何改變：Windows Terminal 仍然是封鎖。」或「逾時，沒有任何改變：Windows Terminal 仍然是封鎖。確認視窗沒有人回答，已自動關閉。」。已經有另一個確認視窗開著時(例如「恢復預設…」的),會說「已經有一個確認視窗開著。請先在那個視窗按允許或取消，再試一次。」,兩種確認一次只能有一個。
+
+解除之後,AI 在每個 AI client 工作階段第一次要操作 Windows Terminal 時,還是會跳出「Deskpass:核准操作 App」視窗問你。和其他高風險 App 一樣,按鈕只有 **「本次允許」** 與 **「拒絕」**,沒有「永遠允許」;而且 Windows Terminal 一律用這個 Windows 視窗問,不會改成在 AI client 裡問(否則 AI 可能在終端機裡替你回答)。「本次允許」只到這個 AI client 工作階段結束。AI 也可以用 `computer_launch_app` 開啟已解除的 Windows Terminal(用 `computer_list_apps` 給的 App 編號,或 `WindowsApps` 底下執行檔的完整路徑);用 `wt` 這個名稱開不了,仍然會被擋。
+
+### 重新封鎖
+
+1. 回到設定網頁。按頁面最上方提醒條的 **「重新封鎖」**;或點 Windows Terminal 那一列,按說明卡裡的 **「重新封鎖」**(小字:「立刻生效，不用確認」)。
+2. 不會跳出確認視窗,按了就生效,網頁顯示「已重新封鎖 Windows Terminal：AI 的下一個操作起就會被擋下。」。提醒條消失,Windows Terminal 那一列回到「封鎖」「內建」「可解除」。
+3. 正在進行中的 AI client 工作階段也一樣:AI 的下一個操作就會被擋下(`blocked_app`),不必重開 AI client。AI 收到的訊息會說這個 App 在封鎖等級,並說明使用者可以在 Deskpass 設定網頁解除封鎖。
+
+解除與重新封鎖都會記在日誌,例如「你在設定網頁解除Windows Terminal的封鎖，改為高風險」「你在設定網頁重新封鎖Windows Terminal」。確認視窗沒有讓它解除的結果(取消、逾時、狀態已改變、視窗無法開啟)也會記一筆「你在設定網頁要求解除Windows Terminal的封鎖」,並標上結果。
+
+英文介面的對照:「Can be unlocked」「Unlock...」「Lock again」「Unlocked」。
+
+### AI 不能操作承載它自己的那個 Windows Terminal
+
+如果 AI client(例如 Claude Code)本身就跑在某個 Windows Terminal 裡,AI 不能透過 Deskpass 操作那個 Windows Terminal,即使你已經解除封鎖。否則 AI 可以在自己的 client 裡替自己按下權限詢問。AI 會收到 `blocked_app`,訊息說這是承載這個 AI client 的終端機,請它轉告你可以把 AI client 改開在別處,例如 VS Code 的終端機。
+
+Deskpass 是靠 AI client 往上的程序(它是從哪個程序啟動的)認出承載它的 Windows Terminal,所以請在 **Terminal App 裡面**(自己打開 Windows Terminal,在分頁裡執行 AI client;承載它的視窗會被認出並擋下,這是預期的結果)或在 **Windows Terminal 以外**(例如 VS Code;要讓 AI 操作 Windows Terminal 就要這樣做)執行 AI client。Windows 11 把 Windows Terminal 設成「預設終端機」時的例外見這一節最後一點。
+
+- 只有承載 AI client 的那個 Windows Terminal 程序被擋,其他 Windows Terminal 程序照常可以操作。較舊的 Windows Terminal(例如 1.12)每個視窗應該各是一個獨立程序,你可以在一個視窗裡跑 AI client,讓它操作另一個視窗(這一點還沒有實機確認)。
+- **Windows Terminal 1.18 以上**所有視窗共用一個程序,AI client 跑在這種 Windows Terminal 裡時,Deskpass 找到的承載程序就是那一個,所有 Windows Terminal 視窗都會對 AI 封鎖。要讓 AI 操作 Windows Terminal,請把 AI client 改開在別處,例如 VS Code 的終端機。
+- Deskpass 判斷不出 AI client 是不是跑在 Windows Terminal 裡(讀不到它往上的程序,或讀到一半斷掉)時,這個 AI client 工作階段不認任何 Windows Terminal 的解除,一律封鎖,訊息與日誌會說明原因(日誌事件 `client_host_unknown`)。如果只是 helper 暫時答不出來(這次查詢失敗),下一次檢查會再問一次,不會讓 Windows Terminal 在整個 AI client 工作階段都被擋;重新啟動 AI client 也會開新的工作階段,再判斷一次。
+- **已知限制:Windows Terminal 是「預設終端機」時。** Windows 11 把 Windows Terminal 設成預設終端機後,如果執行 AI client 的 shell 是從「開始」或「執行」啟動的,承載它的 Windows Terminal 不在 AI client 往上的程序裡(那個 shell 的上層程序是檔案總管),Deskpass 認不出它,也就不會把它當成承載 AI client 的視窗擋下。為了保險,請在 Terminal App 裡面啟動 AI client,或在 Windows Terminal 以外(例如 VS Code)執行。另一種做法(透過主控台主機程序判斷)還在實機驗收裡評估,目前沒有做。
+
+### 如果解除自己失效了
+
+解除紀錄放在 `%LOCALAPPDATA%\deskpass\unlocks.json`,和授權檔分開存放,有簽章保護。檔案被改過、被換回舊的版本,或簽章的金鑰遺失時,整份解除紀錄一律當作沒有解除,Windows Terminal 回到封鎖,日誌記下 `unlock_invalid` 與原因,設定網頁也會顯示它是封鎖。要重新解除,照上面的步驟再做一次。舊版 Deskpass 不讀這個檔,降版時 Windows Terminal 一律是封鎖。開發版 Deskpass 以前寫的 `unlocks.json` 簽章格式不同,也會被當作沒有解除,同樣重新解除一次就好。
+
+**防止舊檔被放回去:登錄裡的底線值。** 光靠檔案擋不住有人把舊的 `unlocks.json` 複製回來(例如你按「重新封鎖」之前的那一份,它的簽章仍然正確)。所以 Deskpass 的 helper 另外在你的登錄裡記一個只增不減的記錄編號(「底線值」):`HKCU\Software\Deskpass\UnlockFloor\<資料夾路徑的雜湊>`,值名稱是 `generation`。任何 Deskpass 讀到有效的 `unlocks.json` 就把底線值提高到檔案的編號;編號低於底線值的檔案一律無效,記為 `unlock_invalid`(原因 `rollback`)。每次寫入(包括「重新封鎖」)都從比底線值更高的編號繼續,所以重新封鎖之後把舊檔放回去,不會讓解除重新生效。把 `unlocks.json` 刪掉或藏起來也算重新封鎖,只要設定網頁在檔案不在的時候讀過一次:這時設定網頁會把底線值再加一,之後把那份檔案放回去也無效。如果檔案不在的期間沒有開過設定網頁,把它放回去仍會恢復解除,因為那份檔案還是你最後一次的決定。
+
+- 它擋得住只能寫檔案的東西(例如把舊的 `unlocks.json` 複製回去);擋不住能寫你登錄(`HKCU`)的程式,那種程式本來就能以你的身分做任何事。授權檔(`grants.json`)目前還只有同一次執行內的回復檢查,這是已知限制,之後會處理。
+- 讀不到底線值時,Deskpass 沒辦法排除舊檔,所以一律當作沒有解除(日誌 `unlock_invalid`,原因 `floor_unavailable`),設定網頁的「解除封鎖…」和「重新封鎖」會回答「現在無法寫入解除紀錄（unlocks.json），沒有做任何變更。請稍後再試。」。
+- 如果底線值的型別不對,或已經到了上限(2^53-1),就再也寫不進解除紀錄(解除和重新封鎖都會失敗):這時請自己刪掉那個登錄機碼(`reg delete "HKCU\Software\Deskpass\UnlockFloor" /f`,會一併刪掉所有資料夾的底線值)。刪掉後底線值從 0 算起,資料夾裡現有的 `unlocks.json` 會重新算數,所以請一併刪掉 `unlocks.json`,或刪完後打開設定網頁確認狀態,再視需要重新解除。
+- 底線值是依資料夾路徑的寫法分開記的:同一個資料夾的另一種寫法(8.3 短檔名、junction、`\\?\` 路徑)各有各的底線值。使用漫遊設定檔時正好相反:`HKCU` 會漫遊,`%LOCALAPPDATA%` 不會,所以多台電腦共用同一個底線值,但各自的 `unlocks.json` 不同步,在另一台電腦上的解除可能被判為 `rollback`,需要重新解除。MSIX 封裝的 AI client 對登錄的寫入有沒有被重新導向,還沒有驗證。
+- 解除安裝時(包括 `-RemoveData`)不會刪這個登錄機碼,見「解除安裝」。
+
+### 風險再說一次
+
+解除之後,每次允許都等於讓 AI 在你的終端機裡有和你一樣的能力,而且它能替終端機裡的 Claude Code 等程式按下權限詢問。請只在你要測試或錄影的時候解除,做完就按「重新封鎖」。AI 每次操作前的詢問是你最後一道把關,不要在看不懂它要做什麼的時候按「本次允許」。
 
 ## 背景操作
 
@@ -340,10 +431,10 @@ Deskpass 附帶一支 Rust 寫的 helper(`dist\deskpass-helper.exe`),真正的�
 因為沒有簽章,請用雜湊值確認你拿到的 zip 沒有被換過。每個版本的 GitHub Release 說明裡都附有 zip 的 SHA-256。在 PowerShell 執行(把檔名換成你下載的):
 
 ```powershell
-Get-FileHash .\deskpass-0.2.0.zip -Algorithm SHA256
+Get-FileHash .\deskpass-0.3.0.zip -Algorithm SHA256
 ```
 
-輸出的 `Hash` 欄位要和 Release 說明裡的 SHA-256 完全相同(十六進位字母大小寫不影響)。不相同就不要安裝,請重新下載,還是不同就回報(見 [SECURITY](../SECURITY.md))。雜湊值只證明檔案和發布者放上去的一樣。zip 是 GitHub 的 Release workflow 從打了 tag 的原始碼建置的,並附有簽署過的建置來源證明;裝了 [GitHub CLI](https://cli.github.com/) 可以執行 `gh attestation verify deskpass-0.2.0.zip --repo norton77930/deskpass`,確認 zip 是哪一個 commit、由哪個 workflow 建置的。要連 GitHub 的建置都不用信任,可以自己照 [開發文件](development.md) 的「Build」和「Packaging」從原始碼建置、打包。
+輸出的 `Hash` 欄位要和 Release 說明裡的 SHA-256 完全相同(十六進位字母大小寫不影響)。不相同就不要安裝,請重新下載,還是不同就回報(見 [SECURITY](../SECURITY.md))。雜湊值只證明檔案和發布者放上去的一樣。zip 是 GitHub 的 Release workflow 從打了 tag 的原始碼建置的,並附有簽署過的建置來源證明;裝了 [GitHub CLI](https://cli.github.com/) 可以執行 `gh attestation verify deskpass-0.3.0.zip --repo norton77930/deskpass`,確認 zip 是哪一個 commit、由哪個 workflow 建置的。要連 GitHub 的建置都不用信任,可以自己照 [開發文件](development.md) 的「Build」和「Packaging」從原始碼建置、打包。
 
 ## SmartScreen 或公司資安擋下時怎麼辦
 
@@ -376,7 +467,21 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\un
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\uninstall.ps1" -RemoveData
 ```
 
-`-RemoveData` 只多刪 `%LOCALAPPDATA%\deskpass` 這一個資料夾,不會刪其他東西。如果它說有些檔案刪不掉,多半是你的 AI client 還在使用 Deskpass:關掉 AI client 和設定網頁後再執行一次。
+`-RemoveData` 只多刪 `%LOCALAPPDATA%\deskpass` 這一個資料夾,不會刪其他東西。登錄機碼 `HKCU\Software\Deskpass\UnlockFloor`(Windows Terminal 解除紀錄的底線值,見「如果解除自己失效了」)**即使加了 `-RemoveData` 也會刻意保留**:刪掉它,別人就能在你重新安裝後把事先存下來的 `grants.key` 和 `unlocks.json` 放回去,讓舊的解除重新生效。保留它不會影響重新安裝,因為新的寫入會從它之上繼續。比較舊的副本一律無效;解除安裝前最後那一份 `unlocks.json`,要等重新安裝後打開過一次設定網頁才會失效(設定網頁發現檔案不在,會把底線值加一),在那之前放回去仍會恢復解除。腳本會說明這件事;要自己刪就執行:
+
+```powershell
+reg delete "HKCU\Software\Deskpass\UnlockFloor" /f
+```
+
+如果它說有些檔案刪不掉,多半是你的 AI client 還在使用 Deskpass:關掉 AI client 和設定網頁後再執行一次。
+
+skill 的移除規則(安裝的規則見「Agent skill」):
+
+- 它用和安裝相同的規則找 Claude Code 的設定資料夾(`CLAUDE_CONFIG_DIR`,否則 `%USERPROFILE%\.claude`),只有 `<設定資料夾>\skills\deskpass` 裡有 Deskpass 標記檔 `.deskpass-skill.json` 時才刪它。所以安裝之後如果 `CLAUDE_CONFIG_DIR` 變了,舊位置的那一份不會被找到,請自己刪。
+- 沒有標記的 `deskpass` 資料夾(你自己建的)會保留,並顯示「保留 …:裡面沒有 Deskpass 標記,不是 Deskpass 裝的。」
+- 設定資料夾裡的其他 skill 和其他東西都不會動。`-RemoveData` 的行為不變,和 skill 無關。
+- 安裝資料夾裡那一份在 `%LOCALAPPDATA%\Programs\Deskpass`,隨程式檔一起刪除。
+- 移除 skill 時出錯(例如資料夾正被別的程式使用)只會警告,其餘的解除安裝照常進行。
 
 解除安裝腳本不會替其他 AI client(CodeBuddy、Cursor、Claude Desktop、Codex CLI)移除設定;如果你當初把定義貼進了它們的設定檔,請自己刪掉那一段。
 
@@ -389,7 +494,8 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\un
 - 打字與按鍵跟著 App 的速度,比一般貼上慢;長文字要分成多次。
 - 部分 Windows 內建 App(小算盤、設定這類 UWP App)無法確認每個字都被讀到,AI 會被要求截圖確認。
 - 背景操作也有做不到或偶爾失靈的情形,見「背景操作」最後的「背景操作的已知限制」。
-- 不支援 MCP elicitation 的 AI client 會改用 Windows 視窗問你,可能遇到 client 逾時,見「各 MCP client 的設定方式」。
+- 解除封鎖的 Windows Terminal:AI 不能操作承載它自己 AI client 的那個 Windows Terminal;Windows Terminal 1.18 以上所有視窗共用一個程序,所以 AI client 跑在這種視窗裡時,所有 Windows Terminal 視窗都封鎖;判斷不出 AI client 在不在 Windows Terminal 裡時也一律封鎖(暫時答不出來時下一次檢查會再問)。Windows Terminal 是預設終端機、而執行 AI client 的 shell 從「開始」或「執行」啟動時,承載它的 Windows Terminal 認不出來;請在 Terminal App 裡面啟動 AI client,或在 Windows Terminal 以外(例如 VS Code)。見「解除與重新封鎖 Windows Terminal」。
+- 不支援 MCP elicitation 的 AI client 會改用 Windows 視窗問你,可能遇到 client 逾時。Deskpass 怎麼避免動作做兩次、沒有帶 `action_id` 的重送為什麼沒有保護,見「各 MCP client 的設定方式」。
 - helper 與安裝腳本沒有數位簽章,見「未簽章的 helper 與 SHA-256」。
 - 更多技術上的限制,見 [開發文件](development.md) 的「Technical limits」。
 

@@ -8,8 +8,8 @@ import { ToolFailure } from "./errors.ts";
 import { GRANTS_FILE, GrantFileVoidError, GrantStore } from "./grants.ts";
 import { HelperClient, type HelperClientOptions } from "./helper-client.ts";
 import { defaultLockDir } from "./lock.ts";
-import { EventLog, type SettingsChangeEvent } from "./log.ts";
-import { TIER_RANK, type Tier } from "./policy.ts";
+import { EventLog, type SettingsChangeEvent, type UnlockInvalidEvent } from "./log.ts";
+import { isUnlockableKey, TIER_RANK, type Tier } from "./policy.ts";
 import { appRows, displayName, grantsState, noStartMenu, recentLogUses, startMenu, type SettingsApp, type StartMenu } from "./settings-apps.ts";
 import { createSettingsLock, readSettingsLock, removeSettingsLock, type SettingsLockRecord } from "./settings-lock.ts";
 import { latestLogDay, LOG_ROWS_MAX, logDay, logDays, retentionSentence } from "./settings-log.ts";
@@ -18,6 +18,7 @@ import { readAllowBackgroundOrUnreadable, SETTINGS_FILE, writeAllowBackground } 
 import { fill, settingsText } from "./settings-strings.ts";
 import { systemTool } from "./system-tools.ts";
 import { uiLanguage, type UiLanguage } from "./ui-language.ts";
+import { UNLOCKS_FILE, UnlockStore } from "./unlocks.ts";
 
 /**
  * Ticket 112: `deskpass settings`, the settings server (spec-deskpass, settings server). A process of its
@@ -126,9 +127,22 @@ type ConfirmState = "pending" | "allowed" | "cancelled" | "timeout" | "changed" 
 interface Confirm {
   id: string;
   key: string;
+  /** Terminal-unlock ticket 03: what the window asks for: Restore default, or Unlock. */
+  kind: "restore" | "unlock";
   state: ConfirmState;
   /** What the page shows for it. */
   message: string;
+}
+
+/** What a confirm's answers come to: the page's text for each, and what `allow` does. */
+interface ConfirmOutcome {
+  cancelled: string;
+  timeout: string;
+  failed: string;
+  /** The write, after the window answered allow, and what came of it (`allowed`, `changed` or `failed`). */
+  allow: () => Promise<[ConfirmState, string]>;
+  /** Logs what came of the confirm, before the page can see it. */
+  record?: (state: ConfirmState) => Promise<void>;
 }
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -401,13 +415,19 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
   };
   const helper = new HelperClient(helperOptions);
   const grantMac = (params: Record<string, unknown>) => helper.request("grant_mac", params);
+  // Terminal-unlock review fix (rollback): unlocks.json also asks the helper for its registry floor.
+  const unlockHelper = { mac: grantMac, floor: (params: { raise_to?: number }) => helper.request("unlock_floor", params) };
   // What it finds wrong in the file is shown on the page, not logged: that log is the MCP server's.
   const grants = new GrantStore({ dir: dataDir, record: async () => undefined });
   const logDir = path.join(dataDir, "logs");
   // Ticket 113: the page's changes, logged as session `settings`; the log is opened at the first
   // change, so a server that only shows the page never touches the log folder.
   let changeLog: EventLog | null = null;
-  const recordChange = (event: SettingsChangeEvent) => (changeLog ??= new EventLog({ dir: logDir, session: SETTINGS_LOG_SESSION })).record(event);
+  const recordChange = (event: SettingsChangeEvent | UnlockInvalidEvent) => (changeLog ??= new EventLog({ dir: logDir, session: SETTINGS_LOG_SESSION })).record(event);
+  // Terminal-unlock ticket 03: unlocks.json beside it, read and written the same way; its readings
+  // are shown on the page, and logged by the MCP server. Review fix: a void reading one of this
+  // server's writes replaces is logged here (`unlock_invalid`), since no reading would log it after.
+  const unlocks = new UnlockStore({ dir: dataDir, record: (event) => recordChange(event), logReadings: false });
   // The Start Menu's apps and names (ticket 116: `list_start_menu_apps`, with their identity keys),
   // read in the background: listing them takes a helper seconds, so the first list is shown without
   // them, and the page's next poll (the revision changes) shows them. They are asked of a helper of
@@ -492,13 +512,15 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
     const retry = verdict.state === "unverified" ? `:${Date.now()}` : "";
     // The page's poll is what asks a failed listing again.
     const named = startMenuNow().state;
-    return digest(`${await version(path.join(dataDir, GRANTS_FILE))}|${await version(path.join(dataDir, SETTINGS_FILE))}|${newest}|${newest ? await version(path.join(logDir, newest)) : "-"}|${verdict.state}${retry}|${named}`).slice(0, 16);
+    // Terminal-unlock ticket 03: an unlock or relock made in another tab shows at this page's next poll.
+    const unlocked = `${await version(path.join(dataDir, UNLOCKS_FILE))}:${(await unlocks.current(unlockHelper)).verdict().state}`;
+    return digest(`${await version(path.join(dataDir, GRANTS_FILE))}|${await version(path.join(dataDir, SETTINGS_FILE))}|${newest}|${newest ? await version(path.join(logDir, newest)) : "-"}|${verdict.state}${retry}|${named}|${unlocked}`).slice(0, 16);
   };
 
   const apps = async () => {
-    const [view, logged] = await Promise.all([grants.current(grantMac), recentLogUses(logDir)]);
+    const [view, logged, unlockView] = await Promise.all([grants.current(grantMac), recentLogUses(logDir), unlocks.current(unlockHelper)]);
     const listedMenu = startMenuNow();
-    return { grants: grantsState(view.verdict(), T), menu: listedMenu.state, apps: await appRows(view, logged, listedMenu, T) };
+    return { grants: grantsState(view.verdict(), T), menu: listedMenu.state, apps: await appRows(view, logged, listedMenu, T, unlockView) };
   };
 
   /**
@@ -613,24 +635,24 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
   };
 
   // Ticket 115: the newest confirm (pending while its window is open), and the helper showing it.
+  // Terminal-unlock ticket 03: one slot for both kinds, so an unlock and a restore never open two windows.
   const restoreText = text.restore;
+  const unlockText = text.unlock;
   let confirm: Confirm | null = null;
   let confirmer: HelperClient | null = null;
   // Ticket 124: the ids of the confirms a newer one replaced (the newest `SUPERSEDED_MAX`), so a page
   // still asking about one is told it was replaced rather than that it is unknown.
-  const superseded: string[] = [];
+  const superseded: { id: string; kind: Confirm["kind"] }[] = [];
+  const busy = () => confirm !== null && confirm.state === "pending";
 
   /**
    * Shows the confirm window for `entry` on a helper of its own and waits for its answer; only
-   * `allow` removes the raise, and only while it is still `tier`. The entry is settled whatever
-   * happens: an answer that is not `allow`, a stop, an error or a server closing writes nothing.
+   * `allow` runs `outcome.allow` (the write, which checks again that the change is still the one
+   * the user confirmed). The entry is settled whatever happens: an answer that is not `allow`, a
+   * stop, an error or a server closing writes nothing. What came of it is recorded
+   * (`outcome.record`) before the page can see it.
    */
-  const runConfirm = async (entry: Confirm, app: SettingsApp, tier: "high" | "blocked", params: Record<string, unknown>) => {
-    const settle = (state: ConfirmState, message: string) => {
-      entry.state = state;
-      entry.message = message;
-    };
-    const values = { name: app.name, tier: tierName[tier], restored: String(params.restored_state) };
+  const runConfirm = async (entry: Confirm, params: Record<string, unknown>, outcome: ConfirmOutcome) => {
     const asked = new HelperClient(helperOptions);
     confirmer = asked;
     let answer: unknown = null;
@@ -643,23 +665,38 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
       if (confirmer === asked) confirmer = null;
       await asked.dispose();
     }
-    if (answer === "cancel") return settle("cancelled", fill(restoreText.cancelled, values));
-    if (answer === "timeout") return settle("timeout", fill(restoreText.timeout, values));
-    if (answer !== "allow" || stopping) return settle("failed", restoreText.failed);
-    let removed: boolean;
-    try {
-      removed = await grants.removeRaise(grantMac, app.key, tier);
-    } catch (error) {
-      return settle("failed", error instanceof GrantFileVoidError ? text.grantsVoid : text.unavailable);
+    let result: [ConfirmState, string];
+    if (answer === "cancel") result = ["cancelled", outcome.cancelled];
+    else if (answer === "timeout") result = ["timeout", outcome.timeout];
+    else if (answer !== "allow" || stopping) result = ["failed", outcome.failed];
+    else result = await outcome.allow();
+    await outcome.record?.(result[0]);
+    entry.state = result[0];
+    entry.message = result[1];
+  };
+
+  /** Opens the confirm window for `key` (no other may be pending) and answers 202 with its id at once. */
+  const beginConfirm = (res: ServerResponse, kind: Confirm["kind"], key: string, pending: string, params: Record<string, unknown>, outcome: ConfirmOutcome) => {
+    const entry: Confirm = { id: randomToken(), key, kind, state: "pending", message: pending };
+    if (confirm !== null) {
+      superseded.push({ id: confirm.id, kind: confirm.kind });
+      if (superseded.length > SUPERSEDED_MAX) superseded.shift();
     }
-    if (!removed) return settle("changed", fill(restoreText.changed, values));
-    await recordChange({ event: "tier_raise_removed", key: app.key, ...pathOf(app) });
-    settle("allowed", fill(restoreText.allowed, values));
+    confirm = entry;
+    const release = hold();
+    void runConfirm(entry, params, outcome)
+      .catch(async () => {
+        if (entry.state !== "pending") return;
+        await outcome.record?.("failed").catch(() => undefined);
+        entry.state = "failed";
+        entry.message = outcome.failed;
+      })
+      .finally(release);
+    return json(res, { ok: true, pending: true, id: entry.id, message: pending }, 202);
   };
 
   /** `/api/restore`: asks the confirm window to remove the app's raise; writes nothing itself. */
   const restore = async (res: ServerResponse, request: Record<string, string>) => {
-    const busy = () => confirm !== null && confirm.state === "pending";
     if (busy()) return refuseChange(res, "confirm_busy", restoreText.busy);
     const { grants: state, apps: rows } = await apps();
     const app = rows.find((row) => row.key === request.key);
@@ -680,32 +717,104 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
       restored_state: confirmText(restored, CONFIRM_STATE_MAX),
       timeout_ms: CONFIRM_CHANGE_DIALOG_MS,
     };
-    const entry: Confirm = { id: randomToken(), key: app.key, state: "pending", message: restoreText.pending };
-    if (confirm !== null) {
-      superseded.push(confirm.id);
-      if (superseded.length > SUPERSEDED_MAX) superseded.shift();
-    }
-    confirm = entry;
-    const release = hold();
-    void runConfirm(entry, app, tier, params)
-      .catch(() => {
-        if (entry.state === "pending") {
-          entry.state = "failed";
-          entry.message = restoreText.failed;
+    const values = { name: app.name, tier: tierName[tier], restored: params.restored_state };
+    return beginConfirm(res, "restore", app.key, restoreText.pending, params, {
+      cancelled: fill(restoreText.cancelled, values),
+      timeout: fill(restoreText.timeout, values),
+      failed: restoreText.failed,
+      allow: async () => {
+        let removed: boolean;
+        try {
+          removed = await grants.removeRaise(grantMac, app.key, tier);
+        } catch (error) {
+          return ["failed", error instanceof GrantFileVoidError ? text.grantsVoid : text.unavailable];
         }
-      })
-      .finally(release);
-    return json(res, { ok: true, pending: true, id: entry.id, message: restoreText.pending }, 202);
+        if (!removed) return ["changed", fill(restoreText.changed, values)];
+        await recordChange({ event: "tier_raise_removed", key: app.key, ...pathOf(app) });
+        return ["allowed", fill(restoreText.allowed, values)];
+      },
+    });
   };
 
   /**
-   * `GET /api/restore?id=`: where the confirm of `id` is (only the newest one is known). Ticket 124:
+   * Terminal-unlock ticket 03: `/api/unlock` `{ key }` asks the confirm window to unlock an app of the
+   * unlockable list that the list shows blocked and not unlocked; writes nothing itself. Only the
+   * answer `allow` writes (`UnlockStore.unlock`, which writes nothing when the reading it starts from
+   * already unlocks the app: `changed`). Each result is logged: `tier_unlocked`, else `unlock_confirm`.
+   */
+  const unlock = async (res: ServerResponse, request: Record<string, string>) => {
+    if (busy()) return refuseChange(res, "confirm_busy", unlockText.busy);
+    const key = request.key as string;
+    if (!isUnlockableKey(key)) return refuseChange(res, "not_unlockable", unlockText.notUnlockable);
+    const app = await listed(key);
+    if (!app) return refuseChange(res, "unknown_app", text.unknownApp);
+    if (app.unlock === "in_force") return refuseChange(res, "already_unlocked", fill(unlockText.alreadyUnlocked, { name: app.name }));
+    if (app.unlock !== "available" || app.tier !== "blocked") return refuseChange(res, "not_unlockable", unlockText.notUnlockable);
+    // A file the helper cannot verify now cannot be written either: no window for a write that would fail.
+    if ((await unlocks.current(unlockHelper)).verdict().state === "unverified") return json(res, { ok: false, reason: "unavailable", message: unlockText.unavailable }, 503);
+    // Checked again after the reads above: two requests at once must not open two windows.
+    if (busy() || stopping) return refuseChange(res, "confirm_busy", unlockText.busy);
+    const params = {
+      kind: "unlock",
+      message: fill(unlockText.window, {
+        name: confirmText(app.name, CONFIRM_NAME_MAX) || unlockText.unnamed,
+        from: tierName.blocked,
+        to: tierName.high,
+        seconds: Math.round(CONFIRM_CHANGE_DIALOG_MS / 1000),
+      }),
+      timeout_ms: CONFIRM_CHANGE_DIALOG_MS,
+    };
+    const values = { name: app.name };
+    return beginConfirm(res, "unlock", app.key, unlockText.pending, params, {
+      cancelled: fill(unlockText.cancelled, values),
+      timeout: fill(unlockText.timeout, values),
+      failed: unlockText.failed,
+      allow: async () => {
+        let written: boolean;
+        try {
+          written = await unlocks.unlock(unlockHelper, app.key);
+        } catch {
+          return ["failed", unlockText.unavailable];
+        }
+        return written ? ["allowed", fill(unlockText.allowed, values)] : ["changed", fill(unlockText.changed, values)];
+      },
+      record: (state) =>
+        recordChange(state === "allowed" ? { event: "tier_unlocked", key: app.key, ...pathOf(app) } : { event: "unlock_confirm", key: app.key, ...pathOf(app), result: state === "pending" ? "failed" : state }),
+    });
+  };
+
+  /**
+   * Terminal-unlock ticket 03: `/api/relock` `{ key }` removes the unlock of an app of the unlockable
+   * list at once, with no confirm window (it only tightens), logged `tier_relocked`; `not_unlocked`
+   * when it has none. A running MCP server reads unlocks.json again at its next approval check.
+   */
+  const relock = async (res: ServerResponse, request: Record<string, string>) => {
+    const key = request.key as string;
+    if (!isUnlockableKey(key)) return refuseChange(res, "not_unlockable", unlockText.notUnlockable);
+    const app = await listed(key);
+    const name = app?.name ?? displayName(startMenuNow().names, key, null, null);
+    let relocked: boolean;
+    try {
+      relocked = await unlocks.relock(unlockHelper, key);
+    } catch {
+      return json(res, { ok: false, reason: "unavailable", message: unlockText.unavailable }, 503);
+    }
+    if (!relocked) return refuseChange(res, "not_unlocked", fill(unlockText.notUnlocked, { name }));
+    await recordChange({ event: "tier_relocked", key, ...(app ? pathOf(app) : {}) });
+    return json(res, { ok: true, message: fill(unlockText.relocked, { name }) });
+  };
+
+  /**
+   * `GET /api/restore?id=` (terminal-unlock ticket 03: and `GET /api/unlock?id=`, the same): where the
+   * confirm of `id` is (only the newest one is known, of either kind). Ticket 124:
    * one a newer confirm replaced is `superseded` (what came of it is no longer kept: the page reloads
    * the App list); an id this server never gave is 404.
    */
   const confirmStatus = (res: ServerResponse, params: URLSearchParams) => {
     const ids = params.getAll("id");
-    if (ids.length === 1 && superseded.includes(ids[0]!)) return json(res, { id: ids[0], state: "superseded", message: restoreText.superseded });
+    // Review fix: answered in the replaced confirm's own words, Unlock's or Restore default's.
+    const replaced = ids.length === 1 ? superseded.find((entry) => entry.id === ids[0]) : undefined;
+    if (replaced) return json(res, { id: replaced.id, state: "superseded", message: replaced.kind === "unlock" ? unlockText.superseded : restoreText.superseded });
     if (ids.length !== 1 || confirm === null || confirm.id !== ids[0]) return send(res, 404, "text/plain; charset=utf-8", T.notFound);
     return json(res, { id: confirm.id, key: confirm.key, state: confirm.state, message: confirm.message });
   };
@@ -714,7 +823,7 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
    * Ticket 126: the confirm whose window is open, as `/api/apps` sends it (null when none is): a page
    * reloaded meanwhile (or another tab) waits for that one instead of asking for a second window.
    */
-  const openConfirm = () => (confirm !== null && confirm.state === "pending" ? { id: confirm.id, key: confirm.key, state: confirm.state, message: confirm.message } : null);
+  const openConfirm = () => (confirm !== null && confirm.state === "pending" ? { id: confirm.id, key: confirm.key, kind: confirm.kind, state: confirm.state, message: confirm.message } : null);
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const method = req.method ?? "";
@@ -750,6 +859,9 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
       return refuse(res);
     }
     lastActivity = Date.now();
+    // An authenticated request being answered is activity until its answer is sent: an idle stop must not
+    // cut it off while it waits on the helper (the status poll reads the unlock floor through it).
+    res.once("close", hold());
 
     if (method === "GET") {
       switch (url.pathname) {
@@ -768,6 +880,7 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
         case "/api/log":
           return logOfDay(res, url.searchParams);
         case "/api/restore":
+        case "/api/unlock":
           return confirmStatus(res, url.searchParams);
         case "/api/settings":
           return json(res, await settings());
@@ -782,6 +895,14 @@ async function startServer(dataDir: string, options: SettingsOptions, lang: UiLa
         case "/api/restore": {
           const request = changeRequest(req.headers["content-type"], await body, ["key"]);
           return request ? restore(res, request) : badRequest(res);
+        }
+        case "/api/unlock": {
+          const request = changeRequest(req.headers["content-type"], await body, ["key"]);
+          return request ? unlock(res, request) : badRequest(res);
+        }
+        case "/api/relock": {
+          const request = changeRequest(req.headers["content-type"], await body, ["key"]);
+          return request ? relock(res, request) : badRequest(res);
         }
         case "/api/raise": {
           const request = changeRequest(req.headers["content-type"], await body, ["key", "tier"]);

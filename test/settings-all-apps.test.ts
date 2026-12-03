@@ -131,7 +131,12 @@ test("ticket 133: the Start Menu adds no rows: only what the AI used is listed, 
     assert.equal(rows.length, 4);
     assert.equal(rows.find((row) => row.name === "設定")?.why, "Windows 設定與控制台：能變更系統設定，所以內建為高風險。");
     assert.equal(rows.find((row) => row.name === "Plain")?.publisher, "沒有可驗證的簽章");
-    assert.deepEqual(await appRows(view, [], startMenu(enumeration)), [], "nothing the AI used: no rows, however many apps the Start Menu lists");
+    // Terminal-unlock ticket 03: the one exception is the installed Store Windows Terminal, listed so it can be unlocked.
+    assert.deepEqual(
+      (await appRows(view, [], startMenu(enumeration))).map((row) => [row.key, row.unlock]),
+      [["package:microsoft.windowsterminal_8wekyb3d8bbwe", "available"]],
+      "nothing the AI used: no rows but the app you can unlock, however many apps the Start Menu lists",
+    );
   } finally {
     await done();
   }
@@ -145,7 +150,8 @@ test("an app the AI used and the Start Menu lists is one row, with the Start Men
     const tortoise = rows.filter((row) => row.key === TORTOISE_KEY);
     assert.equal(tortoise.length, 1);
     assert.deepEqual([tortoise[0]?.name, tortoise[0]?.lastUsedAt], ["TortoiseGit", "2026-10-20T08:00:00.000Z"]);
-    assert.deepEqual(rows.map((row) => row.key), [TORTOISE_KEY]);
+    // Terminal-unlock ticket 03: the installed Store Windows Terminal follows, unused, so it can be unlocked.
+    assert.deepEqual(rows.map((row) => row.key), [TORTOISE_KEY, "package:microsoft.windowsterminal_8wekyb3d8bbwe"]);
   } finally {
     await done();
   }

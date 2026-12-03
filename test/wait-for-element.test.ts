@@ -397,7 +397,7 @@ test("a timeout of an element step stops the batch like any failed step", async 
     assert.equal(result.isError, true);
     assert.equal(lines[0], "wait_timeout");
     assert.equal(lines[1], "stopped at step 1 of 2: wait_timeout");
-    assert.match(lines[2] ?? "", /^\[1\] wait_for: wait_timeout \(sent: false\) /);
+    assert.match(lines[2] ?? "", /^\[1\] wait_for: wait_timeout \(sent: false, outcome: not_performed\) /);
     assert.equal(lines[3], "[2] wait: not run");
   });
 });

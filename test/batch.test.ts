@@ -57,9 +57,14 @@ test("computer_batch lists one step schema per single tool but launch_app, made 
       // element_action has its own `action` parameter: in a step it is named after the step's action.
       const own = (name: string) => (name === "action" ? action : name);
       const { action: _stepAction, ...properties } = step.properties;
+      // Action-id ticket 03: action_id belongs to a whole call, so a step leaves it out.
       assert.deepEqual(
         properties,
-        Object.fromEntries(Object.entries(tool.inputSchema.properties ?? {}).map(([name, schema]) => [own(name), schema])),
+        Object.fromEntries(
+          Object.entries(tool.inputSchema.properties ?? {})
+            .filter(([name]) => name !== "action_id")
+            .map(([name, schema]) => [own(name), schema]),
+        ),
         action,
       );
       assert.deepEqual(step.required, ["action", ...(tool.inputSchema.required ?? []).map(own)], action);
@@ -186,7 +191,7 @@ test("a paste_text step stopped before its Ctrl+V ends the batch with sent: fals
   );
   try {
     assert.equal(result.isError, true);
-    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: interrupted", `[1] paste_text: interrupted (sent: false) ${INTERRUPTED}`, "[2] press_key: not run"]);
+    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: interrupted", `[1] paste_text: interrupted (sent: false, outcome: not_performed) ${INTERRUPTED}`, "[2] press_key: not run"]);
   } finally {
     await harness.close();
   }
@@ -213,7 +218,7 @@ test("ticket 87: a step's sent follows the helper's input_sent: false for each p
   for (const [message, sent] of cases) {
     assert.deepEqual(
       await failedPaste({ code: "input_failed", message, data: { input_sent: sent } }),
-      ["stopped at step 1 of 2: input_failed", `[1] paste_text: input_failed (sent: ${sent}) ${message}`, "[2] press_key: not run"],
+      ["stopped at step 1 of 2: input_failed", `[1] paste_text: input_failed (sent: ${sent}, outcome: ${sent ? "unknown" : "not_performed"}) ${message}`, "[2] press_key: not run"],
       message,
     );
   }
@@ -237,7 +242,7 @@ test("ticket 92: a type_text step refused in a password field ends the batch the
   );
   try {
     assert.equal(result.isError, true);
-    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: password_field", `[1] type_text: password_field (sent: false) ${PASSWORD_FIELD}`, "[2] press_key: not run"]);
+    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: password_field", `[1] type_text: password_field (sent: false, outcome: not_performed) ${PASSWORD_FIELD}`, "[2] press_key: not run"]);
     assert.ok(!lines.join("\n").includes("hunter2"));
     assert.equal(methodsOf(await harness.requests()).includes("press_key"), false);
   } finally {
@@ -257,7 +262,7 @@ test("ticket 92 review: a type_text step stopped where its Tab moved the focus i
   );
   try {
     assert.equal(result.isError, true);
-    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: password_field", `[1] type_text: password_field (sent: true) ${partial}`, "[2] press_key: not run"]);
+    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: password_field", `[1] type_text: password_field (sent: true, outcome: unknown) ${partial}`, "[2] press_key: not run"]);
   } finally {
     await harness.close();
   }
@@ -271,7 +276,7 @@ test("ticket 87: without input_sent (an older helper) a paste_text input_failed 
   const message = "The target window did not read the input within the 5-second limit for one call, so Ctrl+V was not sent and nothing was pasted.";
   assert.deepEqual(await failedPaste({ code: "input_failed", message }), [
     "stopped at step 1 of 2: input_failed",
-    `[1] paste_text: input_failed (sent: true) ${message}`,
+    `[1] paste_text: input_failed (sent: true, outcome: unknown) ${message}`,
     "[2] press_key: not run",
   ]);
 });
@@ -298,7 +303,7 @@ test("a stop between two steps ends the batch: the next step sends nothing at al
     assert.deepEqual(lines.slice(1), [
       "stopped at step 2 of 3: interrupted",
       "[1] type_text: ok Typed text into the target window.",
-      `[2] press_key: interrupted (sent: false) ${INTERRUPTED}`,
+      `[2] press_key: interrupted (sent: false, outcome: not_performed) ${INTERRUPTED}`,
       "[3] type_text: not run",
     ]);
     assert.equal(afterStop(await harness.requests()).at(-1), "type_text");
@@ -320,7 +325,7 @@ test("a stop after a step's input was sent ends the batch with that step's actio
   );
   try {
     assert.equal(result.isError, true);
-    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: interrupted", `[1] type_text: interrupted (sent: true) ${STOPPED_AFTER_ACTION}`, "[2] press_key: not run"]);
+    assert.deepEqual(lines.slice(1), ["stopped at step 1 of 2: interrupted", `[1] type_text: interrupted (sent: true, outcome: unknown) ${STOPPED_AFTER_ACTION}`, "[2] press_key: not run"]);
     assert.equal(afterStop(await harness.requests()).at(-1), "type_text");
   } finally {
     await harness.close();
@@ -428,7 +433,7 @@ test("the 60 second limit is checked between steps: the step in progress finishe
   try {
     assert.equal(result.isError, true);
     assert.deepEqual(lines.slice(0, 3), ["timeout", "stopped at step 2 of 3: timeout", "[1] type_text: ok Typed text into the target window."]);
-    assert.match(lines[3] ?? "", /^\[2\] press_key: timeout \(sent: false\) .*60-second limit.*after 1 of 3 steps/);
+    assert.match(lines[3] ?? "", /^\[2\] press_key: timeout \(sent: false, outcome: not_performed\) .*60-second limit.*after 1 of 3 steps/);
     assert.equal(lines[4], "[3] type_text: not run");
     assert.deepEqual(methodsOf(await harness.requests()).filter((method) => ["type_text", "press_key"].includes(method)), ["type_text"]);
   } finally {
@@ -483,7 +488,7 @@ test("a step refused for what the batch started with (no screenshot) fails when 
   try {
     assert.equal(result.isError, true);
     assert.deepEqual(lines.slice(1, 3), ["stopped at step 2 of 3: no_screenshot", "[1] type_text: ok Typed text into the target window."]);
-    assert.match(lines[3] ?? "", /^\[2\] click: no_screenshot \(sent: false\) /);
+    assert.match(lines[3] ?? "", /^\[2\] click: no_screenshot \(sent: false, outcome: not_performed\) /);
     assert.deepEqual(methodsOf(await harness.requests()).filter((method) => ["type_text", "click", "press_key"].includes(method)), ["type_text"]);
   } finally {
     await harness.close();
@@ -572,7 +577,7 @@ test("a batch stops at the first step that fails: its code, message and sent are
       "input_failed",
       "stopped at step 2 of 3: input_failed",
       "[1] type_text: ok Typed text into the target window.",
-      `[2] press_key: input_failed (sent: true) ${UNREAD}`,
+      `[2] press_key: input_failed (sent: true, outcome: unknown) ${UNREAD}`,
       "[3] type_text: not run",
     ]);
     assert.equal(result.content?.length, 1, "no images");
@@ -594,7 +599,7 @@ test("a step whose app the user does not approve stops the batch before it sends
   try {
     assert.equal(result.isError, true);
     assert.equal(lines[1], "stopped at step 2 of 3: approval_declined");
-    assert.match(lines[3] ?? "", /^\[2\] type_text: approval_declined \(sent: false\) /);
+    assert.match(lines[3] ?? "", /^\[2\] type_text: approval_declined \(sent: false, outcome: not_performed\) /);
     assert.equal(lines[4], "[3] press_key: not run");
     assert.equal(harness.elicitations.length, 1);
     assert.deepEqual(methodsOf(await harness.requests()).filter((method) => !READS.has(method)), []);
@@ -678,7 +683,7 @@ test("off Windows a batch is refused as a whole with windows_only, like a single
   const { harness, result, text } = await runBatch({ elicitation: "form", platform: "linux" }, [{ action: "wait", seconds: 0.1 }]);
   try {
     assert.equal(result.isError, true);
-    assert.equal(text.join("\n"), "windows_only\nDeskpass supports Windows only.");
+    assert.equal(text.join("\n"), "windows_only\nDeskpass supports Windows only.\nsent: false, outcome: not_performed - nothing was sent; the call can be repeated.");
     assert.deepEqual(methodsOf(await harness.requests()), []);
   } finally {
     await harness.close();
@@ -697,7 +702,7 @@ test("a helper crash in a step's input ends the batch there with sent: true and 
   try {
     assert.equal(result.isError, true);
     assert.equal(lines[1], "stopped at step 2 of 3: helper_crashed");
-    assert.match(lines[3] ?? "", /^\[2\] type_text: helper_crashed \(sent: true\) /);
+    assert.match(lines[3] ?? "", /^\[2\] type_text: helper_crashed \(sent: true, outcome: unknown\) /);
     assert.equal(lines.at(-1), "[3] press_key: not run");
     assert.equal(methodsOf(await harness.requests()).at(-1), "type_text");
   } finally {
@@ -717,7 +722,7 @@ test("a step that fails with an unexpected error ends the batch with internal", 
   try {
     assert.equal(result.isError, true);
     assert.equal(lines[1], "stopped at step 1 of 2: internal", lines.join("\n"));
-    assert.match(lines[2] ?? "", /^\[1\] screenshot: internal \(sent: false\) /);
+    assert.match(lines[2] ?? "", /^\[1\] screenshot: internal \(sent: false, outcome: not_performed\) /);
     assert.equal(lines[3], "[2] type_text: not run");
     assert.ok(!methodsOf(await harness.requests()).includes("type_text"));
   } finally {
@@ -740,7 +745,7 @@ test("Esc while a later step's app is being approved ends the batch at that step
     assert.deepEqual(lines.slice(1), [
       "stopped at step 2 of 3: interrupted",
       "[1] type_text: ok Typed text into the target window.",
-      `[2] type_text: interrupted (sent: false) ${INTERRUPTED}`,
+      `[2] type_text: interrupted (sent: false, outcome: not_performed) ${INTERRUPTED}`,
       "[3] press_key: not run",
     ]);
     assert.equal(harness.elicitations.length, 1, "only step 1's app was asked about");
@@ -762,9 +767,9 @@ test("ticket 153: a batch step refused with background_unavailable carries that 
     assert.equal(result.isError, true);
     assert.equal(lines[0], "background_unavailable");
     assert.match(lines[2] ?? "", /^\[1\] type_text: ok/);
-    assert.match(lines[3] ?? "", /^\[2\] press_key: background_unavailable \(sent: false\)/);
+    assert.match(lines[3] ?? "", /^\[2\] press_key: background_unavailable \(sent: false, outcome: not_performed\)/);
     assert.deepEqual((result as { structuredContent?: unknown }).structuredContent, {
-      steps: [{ step: 2, action: "press_key", code: "background_unavailable", reason: "tool_needs_foreground", recommended: "foreground" }],
+      steps: [{ step: 2, action: "press_key", code: "background_unavailable", reason: "tool_needs_foreground", recommended: "foreground", sent: false, outcome: "not_performed" }],
     });
   } finally {
     await harness.close();

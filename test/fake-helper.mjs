@@ -58,6 +58,10 @@ async function handleLine(line) {
   // helpers of its own for the Start Menu and for each confirm), and one that took nothing must not put
   // back, from its older copy, a step another one has taken.
   if (scripted) saveScript();
+  // Terminal-unlock ticket 03: a step held until the file `waitFor` appears (the capture launcher's
+  // confirm window, open until it is told the answer); the file's JSON is the rest of the step
+  // (`result`, `error`, ...), and the file is removed once read.
+  if (typeof step.waitFor === "string") Object.assign(step, await heldStep(step.waitFor));
   if (step.delayMs) await delay(step.delayMs);
   if (step.stderr) stderr.write(step.stderr.endsWith("\n") ? step.stderr : `${step.stderr}\n`);
   for (const event of step.events ?? []) writeLine(event);
@@ -79,7 +83,10 @@ async function handleLine(line) {
 
 function defaultStep(method, params) {
   if (method === "grant_mac") return grantMac(params);
-  if (method === "ping") return { result: { version: script.version ?? "17", ...(script.build === undefined ? {} : { build: script.build }) } };
+  if (method === "unlock_floor") return unlockFloor(params);
+  if (method === "ping") return { result: { version: script.version ?? "20", ...(script.build === undefined ? {} : { build: script.build }) } };
+  // Terminal-unlock ticket 05: unless a test scripts it, the process runs in no Windows Terminal (a chain of the process alone).
+  if (method === "process_ancestors") return { result: { chain: [{ pid: params.pid, path: process.execPath, started_ms: Date.now(), package_family_name: null }], complete: true } };
   return { result: {} };
 }
 
@@ -117,6 +124,9 @@ const MAC_FIELDS = {
   grant: { key: isString, display_name: isString, path: isString, created_at: isString, last_used_at: isString },
   raised: { key: isString, tier: isString, created_at: isString },
   file: { version: isCount, generation: isCount, grant_macs: isMacList, raised_macs: isMacList },
+  // Terminal-unlock ticket 01: an entry of unlocks.json and that file itself.
+  unlock: { key: isString, created_at: isString },
+  unlock_file: { version: isCount, generation: isCount, unlock_macs: isMacList },
 };
 // A test case's folders: the OS temp folder and this repository's test-tmp. The fake never touches a grants.key
 // elsewhere, such as the user's own under %LOCALAPPDATA%\deskpass, whatever folder a server under test starts it with.
@@ -129,7 +139,9 @@ function canonicalMacEntry(entry) {
   if (!types || typeof fields !== "object" || fields === null || Array.isArray(fields)) return null;
   const names = Object.keys(fields);
   if (names.length !== Object.keys(types).length || !names.every((name) => Object.hasOwn(types, name) && types[name](fields[name]))) return null;
-  return JSON.stringify(Object.fromEntries(names.sort().map((name) => [name, fields[name]])));
+  // Terminal-unlock review fix (protocol 20): unlocks.json's kinds sign their kind's name too.
+  const signed = entry.kind === "unlock" || entry.kind === "unlock_file" ? { ...fields, kind: entry.kind } : fields;
+  return JSON.stringify(Object.fromEntries(Object.keys(signed).sort().map((name) => [name, signed[name]])));
 }
 
 // Ticket 95: like the real helper, the key is in the folder the fake was started with (`--grants-dir`); a
@@ -167,8 +179,62 @@ function grantMac(params) {
   return { result: { macs, key_state: keyState } };
 }
 
+// Terminal-unlock review fix (rollback): the helper's `unlock_floor`, which the real helper keeps in HKCU per data
+// folder. The fake keeps it in `UNLOCK_FLOOR_FILE` in the case's folder (`--grants-dir`), so every fake of one case
+// shares it, as helpers of one user share the registry, and a test can read or set it (`test/terminal-unlock.test.ts`).
+// `{}` reads it, `{ raise_to }` raises it, never lowers; refused as the real helper refuses.
+const UNLOCK_FLOOR_FILE = "unlock-floor.fake";
+const MAX_FLOOR = Number.MAX_SAFE_INTEGER;
+
+function unlockFloor(params) {
+  const names = typeof params === "object" && params !== null && !Array.isArray(params) ? Object.keys(params) : null;
+  const raiseTo = params?.raise_to;
+  const valid = names !== null && (names.length === 0 || (names.length === 1 && names[0] === "raise_to" && Number.isSafeInteger(raiseTo) && raiseTo >= 0 && raiseTo <= MAX_FLOOR));
+  if (!valid) return { error: { code: "invalid_params", message: "params must be {} or { raise_to: a whole number from 0 to 2^53 - 1 }." } };
+  if (typeof args.grantsDir !== "string") return { error: { code: "internal", message: "The fake helper was started without --grants-dir." } };
+  const file = join(args.grantsDir, UNLOCK_FLOOR_FILE);
+  if (!GRANT_KEY_ROOTS.some((root) => resolve(file).toLowerCase().startsWith(root))) {
+    return { error: { code: "internal", message: "The fake helper only keeps a floor under a temp folder." } };
+  }
+  let floor = 0;
+  try {
+    floor = Number(readFileSync(file, "utf8"));
+  } catch {
+    floor = 0;
+  }
+  if (!Number.isSafeInteger(floor) || floor < 0) return { error: { code: "internal", message: "The unlock floor is not a number." } };
+  if (names.length === 1 && raiseTo > floor) {
+    floor = raiseTo;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, String(floor));
+  }
+  return { result: { floor } };
+}
+
 function writeLine(value) {
   stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+/** Waits until `file` can be read as JSON, removes it, and returns what it held. */
+async function heldStep(file) {
+  for (;;) {
+    let text = null;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      text = null;
+    }
+    if (text !== null) {
+      try {
+        const rest = JSON.parse(text);
+        rmSync(file, { force: true });
+        return rest;
+      } catch {
+        // Still being written: read it again at the next turn.
+      }
+    }
+    await delay(100);
+  }
 }
 
 function delay(ms) {

@@ -1,5 +1,6 @@
 import { toolError } from "./errors.ts";
 import { INTERRUPTED_MESSAGE } from "./helper-client.ts";
+import { NO_STALL_HINT_CODES } from "./stall.ts";
 
 /**
  * Ticket 75: what one step (a tool call, later a batch step or a script call) produced, with no
@@ -24,6 +25,8 @@ export interface StepFailure {
   message: string;
   /** Whether the step sent input before it failed (`sentInput`). */
   sent: boolean;
+  /** The helper says only part of the input was sent (`data.input_partial`); with `sent`, it settles `outcome`. */
+  partial?: boolean;
   /**
    * Ticket 138: structured facts the model reads beside the message, returned as the result's
    * `structuredContent` (background_unavailable's `reason` and `recommended`). Absent for most failures.
@@ -45,6 +48,45 @@ export interface BatchRun {
 export interface BatchStep {
   action: string;
   result?: StepResult;
+}
+
+/**
+ * What a failed state-changing call tells the model about its input: `not_performed` (nothing was
+ * sent, so repeating it is safe), `partial` (only part of the input was sent) or `unknown` (all of
+ * it was sent, or may have been, and the result is not known). Both of the last two ask the model to
+ * look at the screen before it acts again.
+ */
+export type Outcome = "not_performed" | "partial" | "unknown";
+
+/** The rule for `outcome`: what `sent` and the helper's partial mark (`partial`) make of a failure. */
+export function outcomeOf(failure: Pick<StepFailure, "sent" | "partial">): Outcome {
+  if (!failure.sent) return "not_performed";
+  return failure.partial === true ? "partial" : "unknown";
+}
+
+/** The labels a failed state-changing call carries in its `structuredContent` (success carries none). */
+function labelsOf(failure: StepFailure) {
+  return { sent: failure.sent, outcome: outcomeOf(failure) };
+}
+
+/** What the model is told to do after each outcome; the end of a labelled failure's last text line (`outcomeLine`). */
+const OUTCOME_ADVICE: Record<Outcome, string> = {
+  not_performed: "nothing was sent; the call can be repeated.",
+  partial: "only part of the input was sent; look at the window before acting again.",
+  unknown: "the input was sent and what it did is not known; look at the window before acting again.",
+};
+
+/**
+ * Live finding L1: Claude Code shows the model only the text of an `isError` result, so the labels
+ * of a failed state-changing call are also a line at the end of its text (the stall hint, when there
+ * is one, comes after it), with what to do about them. A code whose own message already says what to
+ * do instead (stop, report to the user, resend unchanged: `NO_STALL_HINT_CODES`, the codes the stall
+ * hint leaves alone for the same reason) keeps the labels and gets no advice, which would contradict it.
+ */
+function outcomeLine(failure: StepFailure): string {
+  const labels = labelsOf(failure);
+  const line = `sent: ${labels.sent}, outcome: ${labels.outcome}`;
+  return NO_STALL_HINT_CODES.has(failure.code) ? `${line}.` : `${line} - ${OUTCOME_ADVICE[labels.outcome]}`;
 }
 
 /** A failure the step's own code produced; the step runner settles `sent` (`sentInput`). */
@@ -108,7 +150,7 @@ const STOP_SAYS_IF_SENT: ReadonlySet<string> = new Set(["paste_text"]);
 /**
  * Ticket 76: McpRenderer for a batch. The first text block is the summary (`completed N of M
  * steps`, or `stopped at step K of M: <code>`), then one entry per step: `[i] action: ok <its text>`,
- * `[i] action: <code> (sent: true|false) <its message>`, or `[i] action: not run`. A step's text
+ * `[i] action: <code> (sent: true|false, outcome: <outcome>) <its message>`, or `[i] action: not run`. A step's text
  * may run over several lines (a screenshot's metadata, a tree); every entry starts a line with
  * `[i]`. The images of screenshot and zoom steps follow in step order, each after a text block
  * `image of step i (action)`. A batch that stopped is an error whose text begins with the code on
@@ -133,13 +175,14 @@ export function renderBatch(run: BatchRun) {
       : [],
   );
   // Ticket 153: a failed step's structured facts (background_unavailable's `reason` and `recommended`)
-  // are the batch's `structuredContent` too, as the same tool alone returns them.
-  const failed = failure?.data === undefined ? [] : [{ step: failedAt + 1, action: run.steps[failedAt].action, code: failure.code, ...failure.data }];
+  // are the batch's `structuredContent` too, as the same tool alone returns them. Action-id ticket 01:
+  // with the step's `sent` and `outcome`, the very `sent` its text line shows.
   if (failure) {
+    const failed = { step: failedAt + 1, action: run.steps[failedAt].action, code: failure.code, ...failure.data, ...labelsOf(failure) };
     return {
       isError: true as const,
       content: [{ type: "text" as const, text: `${failure.code}\n${text}` }, ...images],
-      ...(failed.length === 0 ? {} : { structuredContent: { steps: failed } }),
+      structuredContent: { steps: [failed] },
     };
   }
   return { content: [{ type: "text" as const, text }, ...images] };
@@ -148,20 +191,44 @@ export function renderBatch(run: BatchRun) {
 function batchEntry(result: StepResult | undefined): string {
   if (!result) return "not run";
   if (result.ok) return `ok ${result.text.join("\n")}`;
-  return `${result.code} (sent: ${result.sent}) ${result.message}`;
+  return `${result.code} (sent: ${result.sent}, outcome: ${outcomeOf(result)}) ${result.message}`;
 }
 
 /**
  * McpRenderer for one tool: the content a tool call returns. A success is its images, then its
- * text blocks; a failure is the code and message, as `toolError` words every tool failure.
+ * text blocks; a failure is the code and message, as `toolError` words every tool failure. Action-id
+ * ticket 01: the failure of a state-changing tool (`labelled`) also carries `sent` and `outcome` in
+ * its `structuredContent`, beside any facts the failure has (`data`); a read tool's failure does not.
+ * Live finding L1: it also ends its text with the same labels (`outcomeLine`), as that text is all
+ * of an error Claude Code shows the model.
  */
-export function renderStep(result: StepResult) {
-  if (!result.ok) return result.data === undefined ? toolError(result.code, result.message) : { ...toolError(result.code, result.message), structuredContent: result.data };
+export function renderStep(result: StepResult, labelled = false) {
+  if (!result.ok) {
+    const data = labelled ? { ...result.data, ...labelsOf(result) } : result.data;
+    const error = toolError(result.code, labelled ? `${result.message}\n${outcomeLine(result)}` : result.message);
+    return data === undefined ? error : { ...error, structuredContent: data };
+  }
   return {
     content: [
       ...(result.images ?? []).map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
       ...result.text.map((text) => ({ type: "text" as const, text })),
     ],
     ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+  };
+}
+
+/**
+ * Action-id ticket 03: a result answered from the record of an earlier call with `actionId`: that
+ * call's result as it was (its `sent` and `outcome` too), with a first text line saying it is a
+ * replay. Live finding L1: `replayed: true` goes into its `structuredContent` only when the result
+ * has one (a failure's labels, a success's facts). A success without one stays without: Claude Code
+ * shows the model a success's `structuredContent` instead of its text, which would lose the replay
+ * line and the original text.
+ */
+export function renderReplay<T extends { content: readonly unknown[]; structuredContent?: Record<string, unknown> }>(result: T, actionId: string) {
+  return {
+    ...result,
+    content: [{ type: "text" as const, text: `Replay: this is the earlier result of the call with action_id ${actionId}. It was not run again, and nothing was sent now.` }, ...result.content],
+    ...(result.structuredContent === undefined ? {} : { structuredContent: { ...result.structuredContent, replayed: true } }),
   };
 }

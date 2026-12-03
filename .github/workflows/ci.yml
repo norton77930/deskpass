@@ -6,17 +6,28 @@ name: CI
 #
 # Actions are pinned by commit SHA (the tag in the comment); Dependabot (.github/dependabot.yml)
 # proposes updates. The Rust toolchain is rust-toolchain.toml's.
+#
+# The job runs by itself only in the public repository, where hosted runners are free. Development
+# happens in a private repository (docs/adr/0003), where every Windows minute counts against a
+# monthly allowance, so there it runs only when started by hand from the Actions tab.
 
 on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # A newer push to the same pull request replaces the older run; runs on master all finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    if: github.repository == 'norton77930/deskpass' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

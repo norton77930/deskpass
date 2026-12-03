@@ -204,7 +204,13 @@ enum Kind {
     SystemKey { name: String, path: String, combination: String },
     /// Ticket 114: `confirm_change`, a loosening the settings page asks for: "Cancel / Allow".
     ConfirmChange { name: String, current: String, restored: String },
+    /// Terminal-unlock ticket 03: `confirm_change` kind `unlock`: the settings page asks to unlock an
+    /// app; the body is the settings server's text (window X of ticket 02, in its language), shown as given.
+    ConfirmUnlock { message: String },
 }
+
+/// Terminal-unlock ticket 03: the longest `message` a kind `unlock` confirm takes, in characters.
+const CONFIRM_MESSAGE_MAX: usize = 2_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Answer {
@@ -236,6 +242,8 @@ pub fn ask_user(params: &Value) -> Result<Value, (String, String)> {
 /// Ticket 114: `confirm_change` `{app_name, current_state, restored_state, timeout_ms}` shows the
 /// confirm window for restoring `app_name` from `current_state` to its default `restored_state`
 /// (display texts, shown as given) and answers `{answer: "allow" | "cancel" | "timeout"}`.
+/// Terminal-unlock ticket 03 (protocol 18): `{kind: "unlock", message, timeout_ms}` shows the same
+/// window, its body `message` as given; `kind` absent or `restore` is the restore window above.
 pub fn confirm_change(params: &Value) -> Result<Value, (String, String)> {
     crate::input::end_late_key_release();
     let question = parse_confirm(params).map_err(|message| ("invalid_params".to_string(), message))?;
@@ -296,7 +304,21 @@ fn parse_confirm(params: &Value) -> Result<Question, String> {
     let text = |name: &str| {
         params.get(name).and_then(Value::as_str).filter(|value| !value.trim().is_empty()).map(str::to_string).ok_or(format!("{name} must be a non-empty string."))
     };
-    let kind = Kind::ConfirmChange { name: text("app_name")?, current: text("current_state")?, restored: text("restored_state")? };
+    let kind = match params.get("kind") {
+        None => None,
+        Some(value) => Some(value.as_str().ok_or("kind must be restore or unlock.")?),
+    };
+    let kind = match kind {
+        None | Some("restore") => Kind::ConfirmChange { name: text("app_name")?, current: text("current_state")?, restored: text("restored_state")? },
+        Some("unlock") => {
+            let message = text("message")?;
+            if message.chars().count() > CONFIRM_MESSAGE_MAX {
+                return Err(format!("message must be at most {CONFIRM_MESSAGE_MAX} characters."));
+            }
+            Kind::ConfirmUnlock { message }
+        }
+        Some(_) => return Err("kind must be restore or unlock.".to_string()),
+    };
     Ok(Question { kind, timeout: parse_timeout(params)? })
 }
 
@@ -461,8 +483,16 @@ unsafe fn show(question: &Question, given_up: Arc<AtomicBool>) -> Result<Answer,
             strings::text(strings::BUTTON_CONFIRM_CANCEL),
             false,
         ),
+        // Terminal-unlock ticket 03: window X, its text the settings server's.
+        Kind::ConfirmUnlock { message } => (
+            strings::text(strings::CONFIRM_TITLE),
+            message.clone(),
+            strings::text(strings::BUTTON_CONFIRM_ALLOW),
+            strings::text(strings::BUTTON_CONFIRM_CANCEL),
+            false,
+        ),
     };
-    let class = if matches!(question.kind, Kind::ConfirmChange { .. }) { CONFIRM_CLASS } else { CLASS };
+    let class = if matches!(question.kind, Kind::ConfirmChange { .. } | Kind::ConfirmUnlock { .. }) { CONFIRM_CLASS } else { CLASS };
 
     let font = message_font(dpi as u32);
     let margin = scale(16);
@@ -834,5 +864,20 @@ mod tests {
         params["allow_always"] = json!(false);
         let message = parse(&params).err().expect("allow_always refused");
         assert!(message.contains("allow_always"), "{message}");
+    }
+
+    /// Terminal-unlock ticket 03: kind `unlock` carries the settings server's text as given (line
+    /// breaks kept); kind `restore`, or none, is the restore window.
+    #[test]
+    fn a_confirm_of_kind_unlock_carries_its_message_as_given() {
+        let message = "設定網頁要求解除封鎖「Windows Terminal」\r\n\r\n• AI 能在終端機裡執行任何程式。";
+        let question = parse_confirm(&json!({ "kind": "unlock", "message": message, "timeout_ms": 60_000 })).expect("parsed");
+        let Kind::ConfirmUnlock { message: shown } = question.kind else { panic!("not an unlock confirm") };
+        assert_eq!(shown, message);
+        assert_eq!(question.timeout, Duration::from_millis(60_000));
+        let longest = "字".repeat(CONFIRM_MESSAGE_MAX);
+        assert!(parse_confirm(&json!({ "kind": "unlock", "message": longest, "timeout_ms": 60_000 })).is_ok(), "the longest message is counted in characters");
+        let restore = json!({ "kind": "restore", "app_name": "SAP", "current_state": "封鎖", "restored_state": "一般", "timeout_ms": 5_000 });
+        assert!(matches!(parse_confirm(&restore).expect("parsed").kind, Kind::ConfirmChange { .. }));
     }
 }

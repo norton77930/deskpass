@@ -136,7 +136,7 @@ test("a remembered refusal also refuses computer_launch_app and a batch step, wi
     assert.equal(batch.isError, true);
     const text = textContent(batch);
     assert.match(text, /stopped at step 1 of 2: approval_refused_earlier/);
-    assert.match(text, /\[1\] press_key: approval_refused_earlier \(sent: false\) /);
+    assert.match(text, /\[1\] press_key: approval_refused_earlier \(sent: false, outcome: not_performed\) /);
     assert.match(text, /\[2\] press_key: not run/);
     assert.equal(harness.elicitations.length, 1);
     const methods = (await harness.requests()).map((entry) => (entry as { method?: string }).method);

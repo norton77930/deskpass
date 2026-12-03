@@ -40,6 +40,36 @@ fn sap(timeout_ms: u64) -> Value {
     json!({ "app_name": "SAP Logon", "current_state": "封鎖(你設定)", "restored_state": "一般:每次詢問", "timeout_ms": timeout_ms })
 }
 
+/// Terminal-unlock ticket 03: the start of window X's text, as the settings server sends it.
+const UNLOCK_TEXT: &str = "設定網頁要求解除封鎖「Windows Terminal」\r\n\r\n解除後它從「封鎖」變成「高風險」。\r\n• AI 能在終端機裡執行任何程式。";
+
+/// `params` with kind `unlock`.
+fn unlock(mut params: Value) -> Value {
+    params["kind"] = json!("unlock");
+    params
+}
+
+/// Terminal-unlock ticket 03: kind `unlock` shows the text the settings server sends, line breaks
+/// kept, with the same title and "Allow" / "Cancel" buttons; "Allow" answers `allow`.
+#[test]
+fn the_unlock_window_shows_the_settings_servers_text() {
+    if !interactive_desktop() {
+        eprintln!("SKIP interactive: no desktop");
+        return;
+    }
+    let _interactive = interactive_lock::acquire();
+    let mut helper = Helper::spawn();
+    let asked = helper.send("confirm_change", unlock(json!({ "message": UNLOCK_TEXT, "timeout_ms": 30_000 })));
+    let window = wait_for_window(helper.pid(), CONFIRM_CLASS);
+    assert_eq!(control_text(window, TEXT_ID), UNLOCK_TEXT);
+    assert!(window_title(window).contains("Deskpass"), "{:?}", window_title(window));
+    assert_eq!(control_text(window, ALLOW_ID), "允許");
+    assert_eq!(control_text(window, CANCEL_ID), "取消");
+    answer(helper.pid(), "allow");
+    let response = helper.wait(asked, Duration::from_secs(5));
+    assert_eq!(response["result"]["answer"], "allow", "{response}");
+}
+
 /// The window names the app and the change from the current state to the restored one, reminds
 /// the user to cancel a change they did not ask for, and has "Allow" and "Cancel"; a click on
 /// "Allow" answers `allow`, a click on "Cancel" answers `cancel`, and the window is gone after each.
@@ -281,6 +311,14 @@ fn confirm_change_refuses_bad_parameters_without_a_window() {
         (with("timeout_ms", json!(999)), "timeout_ms"),
         (with("timeout_ms", json!(120_001)), "timeout_ms"),
         (with("timeout_ms", json!("60000")), "timeout_ms"),
+        // Terminal-unlock ticket 03: kind `unlock` shows the settings server's `message`; any other kind is refused.
+        (with("kind", json!("loosen")), "kind"),
+        (with("kind", json!(3)), "kind"),
+        (unlock(json!({ "timeout_ms": 5_000 })), "message"),
+        (unlock(json!({ "message": " \r\n ", "timeout_ms": 5_000 })), "message"),
+        (unlock(json!({ "message": 7, "timeout_ms": 5_000 })), "message"),
+        (unlock(json!({ "message": "x".repeat(2_001), "timeout_ms": 5_000 })), "message"),
+        (unlock(json!({ "message": UNLOCK_TEXT })), "timeout_ms"),
     ];
     for (params, named) in cases {
         let response = helper.request("confirm_change", params.clone());

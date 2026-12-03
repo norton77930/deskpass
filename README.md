@@ -55,13 +55,13 @@ tools.
 2. Check it against the SHA-256 in the release notes:
 
    ```powershell
-   Get-FileHash .\deskpass-0.2.0.zip -Algorithm SHA256
+   Get-FileHash .\deskpass-0.3.0.zip -Algorithm SHA256
    ```
 
    Releases are built by the [Release workflow](.github/workflows/release.yml)
    from the tagged source, with a signed build provenance. With the
    [GitHub CLI](https://cli.github.com/) you can check that the zip is the one it
-   built: `gh attestation verify deskpass-0.2.0.zip --repo norton77930/deskpass`.
+   built: `gh attestation verify deskpass-0.3.0.zip --repo norton77930/deskpass`.
 
 3. Extract the zip, open PowerShell in the extracted folder and run:
 
@@ -74,6 +74,32 @@ it in Claude Code when `claude` is on PATH, creates the Start menu shortcut
 "Deskpass Settings", and prints the MCP server definition for your machine and
 copies it to the clipboard, for any other client (see
 [MCP client setup](#mcp-client-setup)). Then restart your AI client.
+
+**Agent skill:** the installer also installs the `deskpass` skill, a short guide
+that teaches an AI how to use the tools well (read the UI tree before taking a
+screenshot, act on elements in the background, batch steps and wait for a
+condition, read text instead of screenshotting it, recover from each error
+code).
+
+- **Where it goes.** A copy is always kept in
+  `%LOCALAPPDATA%\Programs\Deskpass\skills\deskpass`, and the installer prints
+  its path at the end. When Claude Code is there (its config folder exists, or
+  `claude` is on PATH), another goes to `<config folder>\skills\deskpass`. The
+  config folder is `CLAUDE_CONFIG_DIR` when that is set, otherwise
+  `%USERPROFILE%\.claude`; it must be a full path (a relative one is not
+  used, and is not replaced by the default; the installer says that
+  `CLAUDE_CONFIG_DIR` is not a full path).
+- **Upgrades.** The Claude Code copy carries a marker file,
+  `.deskpass-skill.json`. A folder with the marker is replaced whole on the next
+  install, so no file of the old version stays.
+- **A folder you made.** A `deskpass` folder in that place without the marker
+  (or one that is a junction or symlink) is never overwritten or deleted: the installer warns, does not install the
+  skill for Claude Code, and finishes the rest of the install. Rename or remove
+  your folder and run `install.ps1` again to get the skill.
+- **Without Claude Code.** The skill step is skipped without an error. The copy
+  in the install folder is still there: for another AI client, copy that folder
+  (`SKILL.md` and `references\`) into the client's skills folder. The release
+  zip holds the same files in `skills\deskpass`.
 
 **SmartScreen:** the helper and the scripts are not code-signed. `install.ps1`
 removes the downloaded-from-the-internet mark from the installed files, so
@@ -94,7 +120,15 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\un
 ```
 
 Settings and logs in `%LOCALAPPDATA%\deskpass` are kept unless you add
-`-RemoveData`.
+`-RemoveData`. Even then the registry key `HKCU\Software\Deskpass\UnlockFloor`
+(the rollback floor of the Windows Terminal unlock record) is kept on purpose,
+and the uninstaller says how to delete it by hand:
+`reg delete "HKCU\Software\Deskpass\UnlockFloor" /f`. The skill in Claude Code's config folder is removed only when it
+has the Deskpass marker, found by the same rule as at install (so if
+`CLAUDE_CONFIG_DIR` has changed since, the old copy stays); a folder without the
+marker is kept and the uninstaller says why. Other skills and everything else
+in that folder are not touched. The copy in the install folder goes with the
+program files.
 
 ## How it works
 
@@ -109,6 +143,21 @@ dialog and the stop keys.
   and is kept in a signed grants file. Terminals, the registry editor, Task
   Manager and UAC prompts are blocked; browsers, mail, the file manager and
   password managers are asked every session.
+- **One block you can lift: the Store Windows Terminal.** If you want the AI to
+  test an agent in a real terminal or to type into Claude Code while you record
+  a demonstration, you can unlock the Store Windows Terminal (and only that app)
+  on the settings page. Deskpass opens its own confirmation window, which lists
+  the risks, and the unlock takes effect only when you choose Allow there; the
+  AI cannot do it for you. An unlocked Windows Terminal is high risk: the AI is
+  asked in Deskpass's own dialog every session, with no "Always allow", and
+  "Lock again" takes effect at once. The risks are real: the AI can run any
+  program in the terminal, can answer the permission prompts of Claude Code
+  and other programs running there, and text printed in the terminal can steer
+  it. The AI is never allowed to operate the Windows Terminal its own client
+  runs in; run the AI client inside the Terminal app or somewhere else, for
+  example in VS Code's terminal. Windows Terminal Preview, the portable build and every other terminal
+  stay blocked. Why, and the details: [ADR 0004](docs/adr/0004-user-can-unlock-the-store-windows-terminal.md);
+  the steps (in Traditional Chinese) are in the [user guide](docs/user-guide.zh-TW.md).
 - **UI tree first.** `computer_get_ui_tree` lists a window's controls with
   numbers; `computer_click` with `element_index`, `computer_element_action` and
   `computer_set_value` act on them. Screenshots are scaled to the model's image
@@ -136,7 +185,10 @@ dialog and the stop keys.
   than an earlier one, because the text is read from its start). The text
   comes back in a block of its own, marked as app content and not as your
   instructions. The action log records the app, the scope and how many characters
-  were read, never the text.
+  were read, never the text. VS Code's code editor offers its text only when its
+  setting `editor.accessibilitySupport` is `on` (the default, `auto`, leaves it
+  off for Deskpass); then the AI can read about 500 lines around the cursor
+  (`editor.accessibilityPageSize`) and your selection in the editor.
 - **Waiting for a window or an element.** `computer_wait_for` waits until a
   window with some text in its title appears, or until a window closes, or until
   an element whose name or value holds some text appears or goes away (a "Loading"
@@ -162,8 +214,25 @@ dialog and the stop keys.
   A click or a drag holding the Win key needs the same consent, and shares the
   answer. The answer lasts until the MCP server restarts and is never written to
   disk, and each question and answer is logged with the app and the combination.
+- **Not done twice, and what happened.** A call that changes something can carry an
+  `action_id` the AI makes up. Sent again with the same `action_id`, the call returns the
+  first result, with a first line saying it is a replay, and does nothing a second
+  time, even if the first call is still waiting for your answer to an approval
+  question. When the AI client cancels a call before Deskpass has sent any input,
+  nothing is sent, and your answer to the approval question is still remembered.
+  The AI is told to use a new `action_id` for each new action and to reuse one only
+  to resend a call whose result never arrived. These records stay in the
+  server's memory (10 minutes, 200 calls at most) and are never written to disk.
+  When such a call fails, the result says whether input was sent: `outcome` is
+  `not_performed` (nothing was sent, safe to repeat), `partial` (only part of the input
+  was sent) or `unknown` (input was sent and what it did is not known). After
+  `partial` or `unknown` the AI looks at the screen first and does not redo the
+  action. If the AI fails the same call the same way three times in a row, the error
+  asks it to change approach; this is only a hint, and nothing is refused.
 - **Logs without content.** The log records each action and the app it was on,
-  never typed text, clipboard contents or screenshots.
+  never typed text, clipboard contents or screenshots. For a failed call that changes
+  something it also records the `outcome`, and for a call with an `action_id` the id
+  and whether the call was a replay.
 
 Design notes, every tool, and the technical limits are in
 [docs/development.md](docs/development.md). The terms are defined in
@@ -235,9 +304,17 @@ client's configuration, restart the client.
 
 Known limitation: a client that does not support MCP elicitation gets the Windows
 approval dialog instead of an in-client prompt. If that client's tool-call
-timeout is shorter than the time you take to answer the dialog, the call may fail
-on the client side even though you approved. In that case approve the dialog,
-then ask the agent to retry the action; the approval is remembered according to
+timeout is shorter than the time you take to answer the dialog, the client may give
+up on the call while the dialog is still open. Deskpass guards against doing the action
+twice in two ways. If the client cancels the call (MCP cancellation) before any input
+is sent, nothing is sent after you allow, and your answer is remembered, so a retry does
+not ask again. And when the agent sends the call again with the same `action_id`,
+Deskpass returns the first result and never acts twice. Claude Code (checked with
+2.1.334) does send the cancellation when its tool timeout runs out, so an approval you
+answer after the timeout sends nothing; the `action_id` resend still guards a client
+that does not cancel. A call
+sent without an `action_id` and then repeated is not protected. In that case approve the
+dialog, then ask the agent to retry the action; the approval is remembered according to
 your settings.
 
 The full user guide in Traditional Chinese (first approval, the settings page,
@@ -263,6 +340,15 @@ Reproducible numbers only; no speed or success-rate benchmarks.
 - Windows 10 (2004 or later) and Windows 11 only.
 - Windows running as administrator cannot be operated, and Deskpass never
   elevates itself.
+- Unlocked Windows Terminal: Windows Terminal 1.18 and later runs all its windows
+  in one process, so when the AI client runs in such a window, every Windows
+  Terminal window is blocked for the AI; run the AI client somewhere else. When
+  Deskpass cannot read which processes the AI client runs under, no Windows
+  Terminal unlock counts until the helper can answer. When Windows Terminal is
+  the default terminal and the shell that runs the AI client was started from
+  Start or Run, the hosting Windows Terminal is not among those processes and is
+  not recognised (Windows 11 hands the console over); start the AI client inside
+  the Terminal app, or outside Windows Terminal, for example in VS Code.
 - Unsigned apps are recognised by their path: if one moves, or later ships
   signed, the choices you made for it (for example blocking it) no longer apply,
   and the log does not point this out. So is a signed app whose file name is not

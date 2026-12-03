@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { PASTE_TEXT_TIMEOUT_MS } from "../src/config.ts";
 import { createServer } from "../src/server.ts";
 import type { StepResult } from "../src/steps.ts";
-import { connectServer, repoRoot, retryingSpawn, textContent, type FakeHandler } from "./harness.ts";
+import { connectServer, repoRoot, retryingSpawn, textContent, unlabelledText, type FakeHandler } from "./harness.ts";
 
 // Ticket 77: computer_paste_text (seam A: the MCP client, the server, and a scripted helper).
 
@@ -40,7 +40,7 @@ async function pasteAnswered(answer: FakeHandler) {
   const harness = await connectServer({ elicitation: "form", script: { handlers: { get_window: [{ result: demo }], paste_text: [answer] } } });
   try {
     const result = await harness.client.callTool(paste(SECRET));
-    return { result, text: textContent(result), requests: await harness.requests() };
+    return { result, text: unlabelledText(result), requests: await harness.requests() };
   } finally {
     await harness.close();
   }
@@ -51,7 +51,7 @@ test("computer_paste_text takes window_id and text, and says it pastes through t
   try {
     const tool = (await harness.client.listTools()).tools.find((entry) => entry.name === "computer_paste_text");
     assert.ok(tool);
-    assert.deepEqual(Object.keys(tool.inputSchema.properties ?? {}), ["window_id", "text", "delivery_mode", "action_summary"]);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties ?? {}), ["window_id", "text", "delivery_mode", "action_summary", "action_id"]);
     assert.deepEqual(tool.inputSchema.required, ["window_id", "text"]);
     const description = tool.description ?? "";
     assert.match(description, /clipboard/);

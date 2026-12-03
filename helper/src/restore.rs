@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
+use windows::Win32::UI::Input::KeyboardAndMouse::INPUT;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostThreadMessageW, SetForegroundWindow, SetWindowPos, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE,
@@ -514,9 +514,9 @@ unsafe fn give_back(watched: &Watched) {
     }
     #[cfg(debug_assertions)]
     REFUSED_RESTORES.fetch_add(1, Ordering::SeqCst);
-    let nudge = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 } } };
+    let nudge = crate::nudge::zero_move();
     for _ in 0..NUDGE_TRIES {
-        let _ = SendInput(&[nudge], std::mem::size_of::<INPUT>() as i32);
+        let _ = crate::nudge::send_input(&[nudge], std::mem::size_of::<INPUT>() as i32);
         if SetForegroundWindow(user).as_bool() || foreground_inside(user) {
             break;
         }

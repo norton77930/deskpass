@@ -9,6 +9,15 @@
      Either way it prints the MCP server definition for this install (command node, args = the installed dist\index.js)
      as a JSON "mcpServers" block and copies it to the clipboard, for CodeBuddy, Cursor, Claude Desktop, Codex CLI and
      any other MCP client (README.md lists where each one takes it). A clipboard that cannot be written only warns.
+  3b. Copies the agent skill (skills\deskpass in the package) to %LOCALAPPDATA%\Programs\Deskpass\skills\deskpass, and, when
+     Claude Code is there, also to <Claude Code config folder>\skills\deskpass. The config folder is CLAUDE_CONFIG_DIR when that
+     is set, else %USERPROFILE%\.claude, and must be a fully qualified path; Claude Code counts as there when that folder exists
+     or claude is on PATH. The copy holds a marker file (.deskpass-skill.json, managedBy "deskpass" and the version): a folder with
+     the marker is replaced whole on the next install (renamed aside first, so a folder another process is using stays intact),
+     a folder of that name without a valid one is somebody else's and is never touched (a warning is shown). Anything that goes
+     wrong with the copy for Claude Code only warns; the rest of the install carries on. The copy to the program folder is part of
+     copying the program files instead: when it fails the install stops with an error, like any other program file. The closing
+     output prints the path of the installed copy, for other AI clients to use by hand.
   4. Creates the Start menu shortcut "Deskpass Settings" (runs deskpass-settings.vbs through wscript, so no console window stays open).
 
   Messages are shown in English or Traditional Chinese. The environment variable DESKPASS_LANG ("en" or "zh-TW")
@@ -23,8 +32,9 @@
 
 .PARAMETER SkipShellIntegration
   For tests only: does not register the MCP server and does not create the shortcut, it only copies the program files.
-  Together with LOCALAPPDATA pointed at a temporary folder, this tests copying and upgrading without touching user settings.
-  Do not use it for a normal install.
+  Together with LOCALAPPDATA pointed at a temporary folder, this tests copying and upgrading without touching user settings,
+  provided CLAUDE_CONFIG_DIR (or USERPROFILE) points at a temporary folder too: the agent skill step also writes to, and
+  deletes from, the Claude Code config folder, which this switch does not skip. Do not use it for a normal install.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -57,6 +67,12 @@ $Messages = @{
     helperRenamed     = "The old helper is still running; it was renamed to {0} (it will be deleted on the next install)."
     cannotReplace     = "Cannot replace {0}: {1}. Close your AI client (Claude Code, CodeBuddy, Cursor, ...), then run this again."
     filesCopied       = "Program files copied. Settings and logs are in {0}; install and upgrade never touch them."
+    skillInstalled    = "Installed the Deskpass agent skill for Claude Code: {0}"
+    skillNoClaude     = "Claude Code was not found (no config folder and no claude on PATH), so the agent skill was not installed for it."
+    skillBadConfigDir = "CLAUDE_CONFIG_DIR is set but is not a full path ({0}), so the agent skill was not installed for Claude Code. Set it to a full path such as C:\Users\you\.claude (or remove it) and run this again."
+    skillNotOurs      = "Warning: {0} already exists and was not installed by Deskpass, so it was left as it is. The agent skill was not installed for Claude Code; rename or remove that folder and run this again to get it."
+    skillFailed       = "Could not install the agent skill for Claude Code ({0}). The rest of the install is not affected."
+    skillCopyAt       = "Deskpass agent skill (other AI clients can use this folder; copy it into their skills folder): {0}"
     skipIntegration   = "(-SkipShellIntegration: the MCP server was not registered and no shortcut was created)"
     mcpRegistered     = "Registered the MCP server 'deskpass' in Claude Code (user scope)."
     mcpAddFailed      = "claude mcp add failed (exit code {0}): {1}"
@@ -91,6 +107,12 @@ $Messages = @{
     helperRenamed     = "舊版 helper 還在執行,已改名為 {0}(下次安裝時刪除)。"
     cannotReplace     = "無法替換 {0}:{1}。請關閉你的 AI client(Claude Code、CodeBuddy、Cursor 等)後再執行一次。"
     filesCopied       = "程式檔已複製。設定與日誌在 {0},安裝與升級都不會動它。"
+    skillInstalled    = "已為 Claude Code 安裝 Deskpass agent skill:{0}"
+    skillNoClaude     = "找不到 Claude Code(沒有設定資料夾,PATH 上也沒有 claude),所以沒有為它安裝 agent skill。"
+    skillBadConfigDir = "CLAUDE_CONFIG_DIR 已設定,但不是完整路徑({0}),所以沒有為 Claude Code 安裝 agent skill。請把它改成完整路徑,例如 C:\Users\you\.claude(或移除這個設定),再執行一次。"
+    skillNotOurs      = "警告:{0} 已存在,但不是 Deskpass 裝的,所以沒有動它。Claude Code 沒有安裝 agent skill;請把那個資料夾改名或移走,再執行一次就會裝上。"
+    skillFailed       = "無法為 Claude Code 安裝 agent skill({0})。其餘的安裝不受影響。"
+    skillCopyAt       = "給其他 AI client 用的 agent skill(複製這個資料夾到它的 skills 資料夾):{0}"
     skipIntegration   = "(-SkipShellIntegration:沒有註冊 MCP server,也沒有建立捷徑)"
     mcpRegistered     = "已在 Claude Code 註冊 MCP server「deskpass」(user scope)。"
     mcpAddFailed      = "claude mcp add 失敗(結束代碼 {0}):{1}"
@@ -175,7 +197,8 @@ function Invoke-Native([scriptblock]$command) {
 $sourceDir = $PSScriptRoot
 $required = @(
   "dist\index.js", "dist\deskpass-helper.exe", "dist\helper-build.json",
-  "package.json", "uninstall.ps1", "deskpass-settings.vbs", "README.md", "VERSION"
+  "package.json", "uninstall.ps1", "deskpass-settings.vbs", "README.md", "VERSION",
+  "skills\deskpass\SKILL.md", "skills\deskpass\references\errors.md"
 )
 foreach ($file in $required) {
   if (-not (Test-Path -LiteralPath (Join-Path $sourceDir $file))) {
@@ -273,9 +296,104 @@ foreach ($name in $newNames) {
 foreach ($name in @("package.json", "uninstall.ps1", "deskpass-settings.vbs", "README.md", "VERSION")) {
   Copy-Item -LiteralPath (Join-Path $sourceDir $name) -Destination (Join-Path $programDir $name) -Force
 }
+
+# ---- Agent skill, installed copy: replaced whole, so a file the old version had and the new one does not is gone ----
+$sourceSkill = Join-Path $sourceDir "skills\deskpass"
+$programSkill = Join-Path $programDir "skills\deskpass"
+try {
+  New-Item -ItemType Directory -Path (Join-Path $programDir "skills") -Force | Out-Null
+  if (Test-Path -LiteralPath $programSkill) { Remove-Item -LiteralPath $programSkill -Recurse -Force }
+  Copy-Item -LiteralPath $sourceSkill -Destination $programSkill -Recurse -Force
+} catch {
+  Fail (Msg "cannotOverwrite" $programSkill $_.Exception.Message)
+}
 # A zip from mail or a browser marks every file as downloaded; the shortcut's script would then hit SmartScreen.
 Get-ChildItem -LiteralPath $programDir -Recurse -File | Unblock-File
 Write-Host (Msg "filesCopied" $dataDir)
+
+# ---- Agent skill for Claude Code -----------------------------------------------------------------------------
+# Config folder: CLAUDE_CONFIG_DIR when set, else USERPROFILE\.claude (uninstall.ps1 uses the same rule). It must be a fully qualified
+# path (C:\... or \\server\share\...): a relative one, \path or C:path would resolve against the current directory, which is not
+# the same in install.ps1 and uninstall.ps1. The skill is installed only when that folder exists or claude is on PATH. The marker
+# file is what makes the copy Deskpass's own: without a valid one (managedBy is "deskpass"), or when the folder is a junction or
+# symlink, which could lead anywhere, the folder is somebody else's and is left alone.
+# Everything from reading the environment to the move happens inside the try: whatever goes wrong here (a drive that does not
+# exist, a quoted value, a locked folder) is only a warning and the rest of the install carries on.
+# The next three definitions ($skillMarkerName, Get-ClaudeConfigDir, Test-OwnSkillFolder) are repeated in install.ps1 and uninstall.ps1; change them together
+# (each script must run on its own, so they are not shared; test/install-script.test.ts checks that the two copies are identical).
+$skillMarkerName = ".deskpass-skill.json"
+
+function Get-ClaudeConfigDir {
+  $dir = $null
+  if ($env:CLAUDE_CONFIG_DIR) { $dir = $env:CLAUDE_CONFIG_DIR }
+  elseif ($env:USERPROFILE) { $dir = Join-Path $env:USERPROFILE ".claude" }
+  if (-not $dir -or $dir -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)') { return $null }
+  return [System.IO.Path]::GetFullPath($dir)
+}
+
+# True when the folder is a real one (not a junction or symlink) whose marker file says managedBy = deskpass. Unreadable counts as no.
+function Test-OwnSkillFolder($item) {
+  if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $false }
+  try {
+    $marker = [System.IO.File]::ReadAllText((Join-Path $item.FullName $skillMarkerName)) | ConvertFrom-Json
+    return ($marker.managedBy -ceq "deskpass")
+  } catch {
+    return $false
+  }
+}
+
+$staging = $null
+$aside = $null
+try {
+  $configDir = Get-ClaudeConfigDir
+  if (-not $configDir -and $env:CLAUDE_CONFIG_DIR) {
+    # Set, but not a full path (relative, \path, C:path, quoted): said apart from "Claude Code is not installed", which would be false.
+    Write-Host (Msg "skillBadConfigDir" $env:CLAUDE_CONFIG_DIR) -ForegroundColor Yellow
+  } elseif (-not $configDir -or -not ((Test-Path -LiteralPath $configDir) -or (Get-Command claude -ErrorAction SilentlyContinue))) {
+    Write-Host (Msg "skillNoClaude") -ForegroundColor Yellow
+  } else {
+    $skillsDir = Join-Path $configDir "skills"
+    $skillTarget = Join-Path $skillsDir "deskpass"
+    $existing = Get-Item -LiteralPath $skillTarget -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existing -and -not (Test-OwnSkillFolder $existing)) {
+      Write-Host (Msg "skillNotOurs" $skillTarget) -ForegroundColor Yellow
+    } else {
+      New-Item -ItemType Directory -Path $skillsDir -Force | Out-Null
+      # Folders an earlier run left behind (a staging copy, or the old copy renamed aside that could not be deleted) are swept now.
+      # Each result is checked again (a real folder, of that name): Windows PowerShell 5.1 lists a *file* given as -LiteralPath
+      # even with -Directory, and a file named skills must never be deleted here.
+      foreach ($pattern in @(".deskpass-skill-new-*", ".deskpass-skill-old-*")) {
+        Get-ChildItem -LiteralPath $skillsDir -Directory -Force -Filter $pattern -ErrorAction SilentlyContinue |
+          Where-Object { $_.PSIsContainer -and $_.Name -like $pattern -and -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } |
+          ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+      }
+      # Built next to the target and then moved into place, so a failure half way leaves the old copy (or nothing), never a mix.
+      # The old copy is renamed aside, not deleted in place: when another process is using the folder the rename fails as a whole and
+      # everything, the marker included, stays; deleting in place would remove the files and then fail on the folder, leaving an empty
+      # one that no later install would accept as its own.
+      $staging = Join-Path $skillsDir (".deskpass-skill-new-" + [DateTime]::Now.Ticks)
+      Copy-Item -LiteralPath $sourceSkill -Destination $staging -Recurse -Force
+      $markerJson = '{"managedBy":"deskpass","version":"' + $version.Replace('\', '\\').Replace('"', '\"') + '"}'
+      [System.IO.File]::WriteAllText((Join-Path $staging $skillMarkerName), $markerJson, (New-Object System.Text.UTF8Encoding($false)))
+      if ($null -ne $existing) {
+        $asideName = ".deskpass-skill-old-" + [DateTime]::Now.Ticks
+        Rename-Item -LiteralPath $skillTarget -NewName $asideName
+        $aside = Join-Path $skillsDir $asideName
+      }
+      try {
+        Move-Item -LiteralPath $staging -Destination $skillTarget
+      } catch {
+        if ($null -ne $aside) { Rename-Item -LiteralPath $aside -NewName "deskpass"; $aside = $null }
+        throw
+      }
+      if ($null -ne $aside) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
+      Write-Host (Msg "skillInstalled" $skillTarget) -ForegroundColor Green
+    }
+  }
+} catch {
+  if ($null -ne $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+  Write-Host (Msg "skillFailed" $_.Exception.Message) -ForegroundColor Yellow
+}
 
 $claudeLine = "claude mcp add --scope user --transport stdio deskpass -- node `"$serverPath`""
 
@@ -364,5 +482,6 @@ if ($reinstall) {
 } else {
   Write-Host (Msg "doneInstall") -ForegroundColor Green
 }
+Write-Host (Msg "skillCopyAt" $programSkill)
 Write-Host (Msg "uninstallHint" (Join-Path $programDir 'uninstall.ps1'))
 exit 0

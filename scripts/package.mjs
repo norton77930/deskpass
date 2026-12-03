@@ -6,7 +6,7 @@
 // take minutes), so there is no node_modules and no source map (they would point at src/*.ts, which
 // is not shipped). It also holds the release helper and its build id from dist/, a package.json that
 // keeps `"type": "module"` (dist/index.js is an ES module), install.ps1, uninstall.ps1, the
-// settings launcher, README.md and VERSION. Everything the server runs (the settings server, the
+// settings launcher, the agent skill folder skills/deskpass/, README.md and VERSION. Everything the server runs (the settings server, the
 // approval dialog) is inside dist/index.js; nothing else in dist/ is started by path.
 //
 // It does not build the helper: cargo is slow and needs the Rust and C++ tools. It requires
@@ -18,7 +18,7 @@
 // fallback when it is missing.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -38,6 +38,9 @@ export const REQUIRED_FILES = [
   "deskpass-settings.vbs",
   "README.md",
   "VERSION",
+  // The agent skill (skills/deskpass/ in the repo): every file of that folder, same path in the zip.
+  "skills/deskpass/SKILL.md",
+  "skills/deskpass/references/errors.md",
 ];
 
 /** What a development file looks like, and why it does not belong in the zip. */
@@ -106,7 +109,7 @@ export async function bundleServer({ root, outfile }) {
  * Builds the package's folder at `stageDir` (emptied first) and returns its file list.
  * `bundleServer(outfile)` must write the bundled server to `outfile`.
  */
-export async function stagePackage({ bundleServer, helperDir, assetsDir, readme, packageJson, stageDir }) {
+export async function stagePackage({ bundleServer, helperDir, assetsDir, skillDir, readme, packageJson, stageDir }) {
   await rm(stageDir, { recursive: true, force: true });
   await mkdir(join(stageDir, "dist"), { recursive: true });
 
@@ -118,6 +121,7 @@ export async function stagePackage({ bundleServer, helperDir, assetsDir, readme,
   for (const name of ["install.ps1", "uninstall.ps1", "deskpass-settings.vbs"]) {
     await copyFile(join(assetsDir, name), join(stageDir, name));
   }
+  await cp(skillDir, join(stageDir, "skills", "deskpass"), { recursive: true });
   await copyFile(readme, join(stageDir, "README.md"));
   await writeFile(join(stageDir, "VERSION"), `${packageJson.version}\n`);
   return listFiles(stageDir);
@@ -197,6 +201,7 @@ export async function buildPackage(root) {
       bundleServer: (outfile) => bundleServer({ root, outfile }),
       helperDir: join(root, "dist"),
       assetsDir: join(root, "packaging"),
+      skillDir: join(root, "skills", "deskpass"),
       readme: join(root, "README.md"),
       packageJson,
       stageDir,

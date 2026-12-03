@@ -273,6 +273,43 @@ test("zh-TW: changes made on the settings page start with \"You on the settings 
   ]);
 });
 
+test("terminal-unlock ticket 03: an unlock, a relock and each unlock confirm that unlocked nothing read as what you did on the settings page, in zh-TW and English", async () => {
+  const WT = "package:microsoft.windowsterminal_8wekyb3d8bbwe";
+  const names = { ...read, appName: (key: string, path: string | null) => (key === WT ? "Windows Terminal" : read.appName(key, path)) };
+  const settings = (time: string, extra: object) => ({ time: at(time), session: "settings", key: WT, ...extra });
+  const dir = await dataDir({
+    "2026-12-01": [
+      settings("09:00", { event: "unlock_confirm", result: "cancelled" }),
+      settings("09:01", { event: "unlock_confirm", result: "timeout" }),
+      settings("09:02", { event: "unlock_confirm", result: "changed" }),
+      settings("09:03", { event: "unlock_confirm", result: "failed" }),
+      settings("09:04", { event: "tier_unlocked" }),
+      settings("09:05", { event: "tier_relocked" }),
+    ],
+  });
+  const zh = await logDay(dir, "2026-12-01", names);
+  assert.deepEqual(zh.groups[0]!.rows, [
+    { time: "09:00", sentence: "你在設定網頁要求解除Windows Terminal的封鎖", tag: "你取消" },
+    { time: "09:01", sentence: "你在設定網頁要求解除Windows Terminal的封鎖", tag: "逾時未回答" },
+    { time: "09:02", sentence: "你在設定網頁要求解除Windows Terminal的封鎖", tag: "狀態已改變，未解除" },
+    { time: "09:03", sentence: "你在設定網頁要求解除Windows Terminal的封鎖", tag: "確認視窗無法開啟" },
+    { time: "09:04", sentence: "你在設定網頁解除Windows Terminal的封鎖，改為高風險", tag: "你允許" },
+    { time: "09:05", sentence: "你在設定網頁重新封鎖Windows Terminal" },
+  ]);
+  const en = await logDay(dir, "2026-12-01", { ...names, text: SETTINGS_TEXT_EN.logRows });
+  assert.deepEqual(
+    en.groups[0]!.rows.map((row) => [row.sentence, row.tag]),
+    [
+      ["You on the settings page asked to unlock Windows Terminal", "You cancelled"],
+      ["You on the settings page asked to unlock Windows Terminal", "No answer in time"],
+      ["You on the settings page asked to unlock Windows Terminal", "State changed; not unlocked"],
+      ["You on the settings page asked to unlock Windows Terminal", "Confirmation window could not open"],
+      ["You on the settings page unlocked Windows Terminal; it is now high risk", "You allowed"],
+      ["You on the settings page locked Windows Terminal again", undefined],
+    ],
+  );
+});
+
 test("unknown events and malformed lines are skipped without breaking the day", async () => {
   const dir = await dataDir({
     "2026-10-20": [

@@ -99,9 +99,13 @@ fn pointer_input_at_a_point_outside_every_screen_is_refused() {
 
     let shot = helper.request("capture_window", json!({ "window_id": window_id, "target_width": width, "target_height": height }));
     assert_eq!(shot["ok"], true, "{shot}");
+    // Ticket 167: the window as it is after the move, which a rescale may have made a pixel or two
+    // wider or taller (a primary screen at 125% and the topmost at 100%); only the top is exact.
+    let frame = visible_frame(hwnd);
+    let (moved_width, moved_height) = (frame.right - frame.left, frame.bottom - frame.top);
     assert_eq!(
         shot["result"]["visible_parts"],
-        json!([{ "x": 0, "y": 10, "width": width, "height": height - 10 }]),
+        json!([{ "x": 0, "y": 10, "width": moved_width, "height": moved_height - 10 }]),
         "the screenshot must name the on-screen part of the window: {shot}"
     );
 

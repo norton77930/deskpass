@@ -20,6 +20,12 @@
 //! - `raised`: `key`, `tier`, `created_at`, all strings.
 //! - `file`: `version` and `generation` (whole numbers), `grant_macs` and `raised_macs` (arrays
 //!   of strings: the entries' MACs in file order).
+//! - `unlock` (terminal-unlock ticket 01, an entry of unlocks.json): `key`, `created_at`, strings.
+//! - `unlock_file` (unlocks.json itself): `version` and `generation` (whole numbers), `unlock_macs`
+//!   (an array of strings). Each kind has a field set of its own, so a MAC made for one kind never
+//!   verifies as another's: unlocks.json and grants.json share the key, not their MACs.
+//!   Terminal-unlock review fix (protocol 20): these two kinds also sign their kind's name, as a
+//!   `kind` field in the canonical text (`{"created_at":…,"key":…,"kind":"unlock"}`).
 //!
 //! Without a key file, a new key is made (`created`). A file DPAPI refuses as damaged or as not
 //! its own (`ERROR_INVALID_DATA`, `NTE_BAD_DATA`, or `NTE_BAD_KEY_STATE`: the master key is not
@@ -58,6 +64,8 @@ const DPAPI_BLOB_HEADER: [u8; 20] = [1, 0, 0, 0, 0xd0, 0x8c, 0x9d, 0xdf, 0x01, 0
 const GRANT_FIELDS: [&str; 5] = ["key", "display_name", "path", "created_at", "last_used_at"];
 const RAISED_FIELDS: [&str; 3] = ["key", "tier", "created_at"];
 const FILE_FIELDS: [&str; 4] = ["version", "generation", "grant_macs", "raised_macs"];
+const UNLOCK_FIELDS: [&str; 2] = ["key", "created_at"];
+const UNLOCK_FILE_FIELDS: [&str; 3] = ["version", "generation", "unlock_macs"];
 
 /// The grants key, zeroed when dropped.
 struct Key([u8; KEY_LEN]);
@@ -108,7 +116,7 @@ pub fn grant_mac(params: &Value) -> Result<Value, (String, String)> {
         .get("entries")
         .and_then(Value::as_array)
         .and_then(|entries| entries.iter().map(canonical_entry).collect::<Option<Vec<String>>>())
-        .ok_or_else(|| invalid("entries must be an array of { kind: grant | raised | file, fields } with exactly that kind's fields."))?;
+        .ok_or_else(|| invalid("entries must be an array of { kind: grant | raised | file | unlock | unlock_file, fields } with exactly that kind's fields."))?;
     let key_path = key_path()?;
     if let Some(dir) = key_path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| internal(&format!("The grants folder could not be made: {error}")))?;
@@ -125,21 +133,34 @@ fn canonical_entry(entry: &Value) -> Option<String> {
         return None;
     }
     let fields = entry.get("fields")?.as_object()?;
-    let valid = match entry.get("kind")?.as_str()? {
+    let kind = entry.get("kind")?;
+    let valid = match kind.as_str()? {
         "grant" => exact(fields, &GRANT_FIELDS, |_, value| value.is_string()),
         "raised" => exact(fields, &RAISED_FIELDS, |_, value| value.is_string()),
-        "file" => exact(fields, &FILE_FIELDS, |name, value| match name {
-            "version" | "generation" => value.as_u64().is_some(),
-            _ => value.as_array().is_some_and(|macs| macs.iter().all(Value::is_string)),
-        }),
+        "file" => exact(fields, &FILE_FIELDS, file_field),
+        "unlock" => exact(fields, &UNLOCK_FIELDS, |_, value| value.is_string()),
+        "unlock_file" => exact(fields, &UNLOCK_FILE_FIELDS, file_field),
         _ => false,
     };
     if !valid {
         return None;
     }
     // Sorted by name here, whatever order the map keeps.
-    let sorted: BTreeMap<&str, &Value> = fields.iter().map(|(name, value)| (name.as_str(), value)).collect();
+    let mut sorted: BTreeMap<&str, &Value> = fields.iter().map(|(name, value)| (name.as_str(), value)).collect();
+    // Terminal-unlock review fix: unlocks.json's kinds sign their kind's name too (grants.json's kinds keep their
+    // older text), so their MACs could not stand for another kind's even with the same fields.
+    if matches!(kind.as_str(), Some("unlock" | "unlock_file")) {
+        sorted.insert("kind", kind);
+    }
     serde_json::to_string(&sorted).ok()
+}
+
+/// A field of a file's own MAC (`file`, `unlock_file`): `version` and `generation` whole numbers, the MAC lists arrays of strings.
+fn file_field(name: &str, value: &Value) -> bool {
+    match name {
+        "version" | "generation" => value.as_u64().is_some(),
+        _ => value.as_array().is_some_and(|macs| macs.iter().all(Value::is_string)),
+    }
 }
 
 /// Whether `fields` has exactly `names`, each value of the type `typed` says.

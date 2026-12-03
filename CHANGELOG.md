@@ -7,6 +7,207 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- The `deskpass` agent skill, a short guide for an AI that operates Windows apps
+  through the `computer_*` tools. It covers what the tool descriptions cannot,
+  the choices that span several tools: read the window's UI tree first and act
+  on elements by number, with coordinates only for web content, canvases and
+  custom-drawn controls; act in the background by default and take the
+  foreground only as a deliberate choice for one action; write a whole field
+  with `computer_set_value` instead of typing it key by key; combine predictable
+  steps in `computer_batch` and wait for a condition with `computer_wait_for`
+  instead of a guessed number of seconds; read long text with
+  `computer_read_text` instead of screenshots or the clipboard; narrow a large
+  tree with `max_depth`, `interactive_only` or a subtree root; and what to do
+  after each error code (for example `background_unavailable`,
+  `stale_screenshot`, `interrupted`), kept in `references/errors.md` and read
+  only when an error occurs. A test fails when the skill names a tool or error
+  code that the server no longer has.
+  On eight desktop tasks run twice each with Claude Sonnet 5.5, the runs that
+  read the skill took 10 screenshots instead of 32, sent input through the
+  foreground 14 times instead of 24 and hit 4 tool errors instead of 24. They
+  used about 12% more tokens (1,354,205 against 1,205,438). They finished 15
+  of 16 tasks against 16 of 16 without it: in the one failure the
+  Settings window took the foreground after a background action, which the
+  same steps did not cause in seven other runs.
+- `install.ps1` installs the skill. It keeps a copy in
+  `%LOCALAPPDATA%\Programs\Deskpass\skills\deskpass` and prints its path at the
+  end, for AI clients other than Claude Code to use by hand. When Claude Code is
+  there (its config folder exists or `claude` is on PATH) it also installs the
+  skill to `<config folder>\skills\deskpass`, where the config folder is
+  `CLAUDE_CONFIG_DIR` when that is set and `%USERPROFILE%\.claude` otherwise
+  (a full path is required). The installed folder holds a marker file,
+  `.deskpass-skill.json`, with the version; an install over a marked folder
+  replaces it whole, so nothing of the old version stays. A `deskpass` folder
+  without the marker, or one that is a junction or symlink, is never
+  overwritten: the install warns, skips the skill for Claude Code and carries on.
+  Without Claude Code the skill step is skipped without an error. Whatever goes
+  wrong in this step is only a warning. The release zip contains the skill in
+  `skills\deskpass`, covered by the same SHA-256 and build provenance, and the
+  packaging check fails when a skill file is missing.
+- `uninstall.ps1` removes the skill in the Claude Code config folder, found by
+  the same rule as at install, only when the folder has the Deskpass marker; a
+  folder without it is kept and the reason is shown. `-RemoveData` is unchanged.
+  The copy in the install folder goes with the program files. The messages
+  about the skill are in English and Traditional Chinese like the rest of the
+  scripts.
+- The user can unlock the Store Windows Terminal, the one built-in block with an
+  exception. In the settings page's App tab the row of the Store Windows
+  Terminal (listed whenever it is installed, tagged "Can be unlocked") has an
+  "Unlock..." button; Deskpass opens its own confirmation window that lists the
+  risks, and the unlock takes effect only when the user chooses Allow there
+  (focus on Cancel, Allow ignored for 0.7 seconds, Esc, close and 60 seconds
+  without an answer cancel). "Lock again" takes effect at once with no
+  confirmation, also in a running session. An unlocked Windows Terminal is high
+  risk: asked every server session through Deskpass's own dialog (never the
+  client's question), with "Deny" and "Allow once" only. Only that package can be
+  unlocked: Windows Terminal Preview, the portable build, a renamed copy, the
+  `wt` alias and every other terminal stay blocked, and no MCP tool or approval
+  dialog can unlock. The unlock is kept in `unlocks.json` beside the grants file,
+  signed the same way (MAC, `generation`); unlike the grants file, any bad
+  entry voids the whole file, nothing is unlocked and `unlock_invalid` is logged.
+  Rollback is stopped by a floor the helper keeps in the registry
+  (`HKCU\Software\Deskpass\UnlockFloor\<hash of the data folder>`, value
+  `generation`, never lowered): a file below it is void (`unlock_invalid`, reason
+  `rollback`), every write goes on above it and raises it first, and when it
+  cannot be read nothing is unlocked (reason `floor_unavailable`; unlock and
+  relock on the settings page answer 503). It stops anything that can only
+  write files, such as copying an old `unlocks.json` back after a relock. A
+  missing or void file seen by the settings server raises the floor by one, so
+  a hidden file put back later is void too (not when no settings page read the
+  folder while the file was gone); it
+  does not stop something that can write the user's registry, and the grants
+  file still has only the per-process guard. A floor of the wrong type or at its
+  maximum blocks unlocking until the key is deleted by hand.
+  `uninstall.ps1 -RemoveData` keeps this key on purpose and prints the command
+  to delete it (`reg delete "HKCU\Software\Deskpass\UnlockFloor" /f`); only the
+  message of the script changed, not what it deletes.
+  Settings server: `POST /api/unlock` (202 and an `id`, `GET /api/unlock?id=`,
+  sharing the confirm slot with "Restore default...") and `POST /api/relock`;
+  log events `tier_unlocked`, `tier_relocked`, `unlock_confirm`,
+  `unlock_invalid` and `client_host_unknown`. `computer_launch_app` starts an
+  unlocked Windows Terminal by its `computer_list_apps` `app_id` or full path,
+  and `computer_list_apps` marks it blocked or not to match. The helper protocol
+  is now version 20 (`confirm_change` kind `unlock`, `grant_mac` kinds `unlock`
+  and `unlock_file`, `process_ancestors` and `unlock_floor`), so the helper and
+  the server must be from the same build. The signed text of the `unlock` and
+  `unlock_file` kinds includes the kind's name, so an `unlocks.json` from an
+  older development build reads as `bad_mac` and the user unlocks again. See
+  ADR 0004.
+- The AI cannot operate the Windows Terminal that hosts its own AI client, even
+  when unlocked: it gets `blocked_app`, with a message that asks it to tell the
+  user the client can run elsewhere, for example in VS Code's terminal. The
+  server finds the host from the helper's `process_ancestors`, kept once the
+  helper has answered; when the ancestors cannot be read, no Windows Terminal
+  unlock counts, and a failed request is asked again at the next check instead
+  of blocking Windows Terminal for the whole server run. Windows Terminal 1.18
+  and later runs all windows in one process, so there it blocks every Windows
+  Terminal window. Known limit: under Windows 11's default-terminal handoff, a
+  shell started from Start or Run has no Windows Terminal among its ancestors,
+  so the hosting Windows Terminal is not recognised; start the AI client inside
+  the Terminal app or outside Windows Terminal (for example in VS Code).
+- An action is not done twice when the AI sends a call again. The tools that
+  change something (`computer_click`, `computer_set_value`,
+  `computer_element_action`, `computer_type_text`, `computer_paste_text`,
+  `computer_press_key`, `computer_scroll`, `computer_drag`,
+  `computer_move_mouse`, `computer_activate_window`, `computer_launch_app`) and
+  `computer_batch` take an optional parameter `action_id`, an id the AI makes up
+  (1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`; anything else is
+  `invalid_params` and nothing is sent). A batch takes one for the whole batch,
+  and a step that carries one is `invalid_params`. Sending the same call again
+  with the same `action_id` returns what the first call ended with and does not
+  run it again: no lock, no approval question, no input. That result, a replay,
+  starts with a line saying so, followed by the first call's own text, and has
+  `replayed: true` in `structuredContent` when the first result had one (a
+  failure's `sent` and `outcome`; a plain success has none, so the line is how
+  the AI tells); a resend that arrives while the first call is still running (the user has not
+  answered the approval question yet) waits for it. Two new error codes:
+  `action_id_reused` (the id was used for another tool or other parameters;
+  nothing is sent) and `action_in_progress` (the first call did not finish
+  while the resend waited, and may still be acting; the AI must not redo it
+  under a new id). A call that did nothing is not kept, so the same id runs
+  again. The records live in the server's memory only, for 10 minutes or 200
+  calls, and are never written to disk. A call without `action_id` behaves as
+  before. The tool descriptions and the `deskpass` skill tell the AI to use a
+  new `action_id` for every new action and to reuse one only to resend the same
+  call whose result did not arrive.
+- A failed call of a tool that changes something, and the failed step of a
+  `computer_batch`, say in `structuredContent` whether input was sent and what
+  to do about it: `sent` (a boolean) and `outcome`, one of `not_performed`
+  (nothing was sent, safe to repeat), `partial` (only part of the input was
+  sent) or `unknown` (the input was sent and what it did is not known: a helper
+  request that timed out, a helper that died after the input, an app that did
+  not answer a UI Automation action, a paste not read by the target). After
+  `partial` or `unknown` the AI looks at the window before it acts again. The
+  same two labels are a line at the end of the error text, before the stall hint if there is one (`sent: true, outcome:
+  partial - only part of the input was sent; ...`) and, for a batch, on the
+  failed step's line (`(sent: true, outcome: partial)`), because Claude Code
+  shows the model only the text of an error. A success has neither field. The
+  helper's error
+  data gains `input_sent` and `input_partial` for this; the helper protocol
+  version is unchanged.
+- The AI client's cancellation is respected. When the client cancels a call
+  (MCP `notifications/cancelled`), for example because it stopped waiting while
+  the approval question was open, Deskpass checks before the first input is
+  sent and, if the call was cancelled, sends nothing: the call fails
+  `cancelled_before_dispatch` (`not_performed`), and a batch stops before the
+  step it was about to start. The user's answer to the approval question is
+  still remembered, so a retry does not ask again. Input that has begun is never
+  cut short. Claude Code (checked with 2.1.334) sends this cancellation when
+  its tool timeout runs out, so an approval answered after the timeout sends
+  nothing; `action_id` still guards a client that does not cancel.
+- A stall hint. When the same call fails with the same error three times in a
+  row (the same tool, the same parameters apart from `action_id` and
+  `action_summary`, a batch step's `action_summary` too, the same error code),
+  the error text of the third failure and of each one after it ends with a
+  sentence asking the AI to change its approach, or to take a screenshot or read
+  the UI tree first. It is only a hint: nothing is refused. A success, or any
+  other call (a read tool too), starts the count again; a replay is not counted.
+  An error that itself says to stop, to report to the user or to resend the same
+  call later (a stop, an approval refusal, `blocked_app`, `in_use`,
+  `action_in_progress`...) gets no hint and is never counted: the same call
+  failing like that leaves the count as it was, and any other call failing like
+  that starts it again.
+- The action log's `tool_call` line has new optional fields: `action_id` and
+  `replayed` for a call with a valid `action_id` (a replay is a line of its
+  own), and `outcome` for a failed call that changes something. A cancelled call
+  is logged with `result: cancelled_before_dispatch`. The log still never holds
+  typed or pasted text, clipboard content, screenshots, UI trees or window titles.
+
+### Changed
+
+- The `blocked_app` message for a Store Windows Terminal that is not unlocked
+  adds that the user can unlock it on the Deskpass settings page. Other blocked
+  apps' messages are unchanged.
+- The description of `computer_launch_app` says which names `app` accepts: a
+  full executable path or a name registered under App Paths (`notepad`,
+  `mspaint`, `winword`). Many built-in apps such as File Explorer and Settings
+  are not registered, and a URI such as `ms-settings:colors` is not an app, so
+  both fail with `launch_failed`; the description tells the AI to call
+  `computer_list_apps` and launch by its `app_id`, or pass the full executable
+  path. Behaviour is unchanged.
+- `computer_read_text`'s description and the README say how to read VS Code's
+  code editor: its text is offered through UI Automation only while the setting
+  `editor.accessibilitySupport` is `on` (the default `auto` stays off for
+  Deskpass), and then it is about 500 lines around the cursor
+  (`editor.accessibilityPageSize`); otherwise the AI reads the screen or asks
+  the user to turn the setting on.
+- The README's known limitation about a client whose tool-call timeout is
+  shorter than the approval dialog now describes this behaviour: a cancel that
+  arrives before input is sent sends nothing, and sending the call again with
+  the same `action_id` never acts twice.
+
+### Fixed
+
+- `computer_get_ui_tree` no longer numbers an element whose only ability is
+  keyboard focus, such as a plain Win32 container window; 0.2.0 numbered these
+  and gave them `click` and `focus`, though `interactive_only` was meant to
+  change only which numbered elements it keeps. Keyboard focus still makes a
+  numbered element count for `interactive_only`.
+
 ## [0.2.0] - 2026-11-08
 
 ### Added

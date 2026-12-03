@@ -67,10 +67,83 @@ export const BUILT_IN_TIERS: { readonly blocked: readonly TierGroup[]; readonly 
   ],
 };
 
+/**
+ * Terminal-unlock ticket 01: the built-in blocked apps the user may unlock on the settings page
+ * (to `high`), beside the built-in tiers they are an exception to, so the approval check, the
+ * launch pre-check, computer_list_apps and the settings page read the one list. Matched by the
+ * app's identity key only (`package:` and the family): a file of the same name without that package
+ * identity (a portable or renamed copy, another terminal) is not unlockable. `group` is the
+ * built-in group the app is blocked in; only a block for that group's reason is lifted.
+ */
+export const UNLOCKABLE: readonly { readonly family: string; readonly group: BuiltInGroupId }[] = [{ family: "microsoft.windowsterminal_8wekyb3d8bbwe", group: "terminal" }];
+
+/** Terminal-unlock ticket 01: whether `key` (an identity key) is on the unlockable list. */
+export function isUnlockableKey(key: string): boolean {
+  return unlockableEntry(key) !== undefined;
+}
+
+function unlockableEntry(key: string): (typeof UNLOCKABLE)[number] | undefined {
+  return UNLOCKABLE.find((entry) => key === `package:${entry.family}`);
+}
+
+/** Why an app the user unlocked is in the high tier. */
+export const UNLOCKED_WHY = "the user unlocked it from the blocked tier on the settings page";
+
+/**
+ * Terminal-unlock ticket 01: the built-in tier of the app of identity key `key` with the user's
+ * unlock applied (`unlocked`: a valid unlock record names it). An unlockable app blocked for its
+ * group's reason is `high` (`unlock: in_force`) when unlocked, and otherwise stays blocked with
+ * `unlock: available`, so its refusal says it can be unlocked. Any other app, and an unlockable one
+ * blocked for another reason (a process of Deskpass itself), is `builtIn` unchanged. The user's
+ * raises apply after this (`effectiveTier`), so a raise can still make an unlocked app stricter.
+ */
+export function unlockedTier(builtIn: TierMatch, key: string, unlocked: boolean): TierMatch {
+  const entry = unlockableEntry(key);
+  // Review fix: lifted only when the app's own group is the one built-in group it is blocked in.
+  if (!entry || builtIn.tier !== "blocked" || builtIn.groups?.length !== 1 || builtIn.groups[0] !== entry.group) return builtIn;
+  return unlocked ? { tier: "high", why: UNLOCKED_WHY, unlock: "in_force" } : { ...builtIn, unlock: "available" };
+}
+
 /** An app's tier and, for a built-in one, why it is there (null for `normal`). */
 export interface TierMatch {
   tier: Tier;
   why: string | null;
+  /**
+   * Terminal-unlock review fix: every built-in group of its tier the app matches (the first gives
+   * `why`), so an unlock is judged by group, not by the English `why`; absent for a tier that is not
+   * a built-in group's (a process of Deskpass itself, a raise, an unlock, `normal`).
+   */
+  groups?: readonly BuiltInGroupId[];
+  /**
+   * Terminal-unlock ticket 01 (`unlockedTier`): `available` for an unlockable app still blocked,
+   * `in_force` for one the user unlocked (asked through the helper's dialog only); absent otherwise.
+   */
+  unlock?: "available" | "in_force";
+  /**
+   * Terminal-unlock ticket 05 (`clientHostTier`): `this` for the process of an unlockable app
+   * this AI client runs in, `unknown` for an unlocked one while those processes could not be read;
+   * either is blocked, with a refusal of its own. Absent otherwise.
+   */
+  clientHost?: "this" | "unknown";
+}
+
+/** Terminal-unlock ticket 05: why the Windows Terminal process this AI client runs in is blocked. */
+export const CLIENT_HOST_WHY = "it is the Windows Terminal this AI client runs in, where the AI could answer its own client's permission prompts";
+
+/** Terminal-unlock ticket 05: why an unlocked Windows Terminal is blocked when this AI client's processes could not be read. */
+export const CLIENT_HOST_UNKNOWN_WHY = "Deskpass could not tell whether this AI client runs in a Windows Terminal, because the processes it runs under could not be read";
+
+/**
+ * Terminal-unlock ticket 05: `tier` (already unlocked or not, `unlockedTier`) for a process of an
+ * unlockable app that is the one this AI client runs in (`host: "this"`), or for an unlocked one
+ * while those processes are unknown (`host: "unknown"`): blocked, whatever the unlock. Any other
+ * `host` (`null`: not the client's) leaves `tier` as it is. The user's raises still apply after
+ * this, and can only keep it blocked.
+ */
+export function clientHostTier(tier: TierMatch, host: "this" | "unknown" | null): TierMatch {
+  if (tier.unlock === undefined || host === null) return tier;
+  if (host === "this") return { tier: "blocked", why: CLIENT_HOST_WHY, clientHost: "this" };
+  return tier.unlock === "in_force" ? { tier: "blocked", why: CLIENT_HOST_UNKNOWN_WHY, clientHost: "unknown" } : tier;
 }
 
 const OWN_PROCESS_WHY = "it is a process of Deskpass itself";
@@ -82,11 +155,14 @@ export const TIER_RANK: Readonly<Record<Tier, number>> = { normal: 0, high: 1, b
 export const RAISED_WHY = "the user raised it to this tier on the settings page";
 
 /**
- * Ticket 96: the tier an app is treated in, decided in this one place for the approval check
- * (`authorize`), the launch pre-check (`launchRefusal`) and computer_list_apps' blocked marker:
- * its built-in tier, or the user's raise for its identity key (`raised`, the strictest one there
- * is) when that is stricter. A raise that is not stricter (one asking to lower or keep the built-in
- * tier) changes nothing and is reported as `ignoredRaise`, for the `not_higher` log event.
+ * Ticket 96: the last step of the tier an app is treated in, the user's raise: `builtIn` (the
+ * built-in tier, with the user's unlock and this AI client's Windows Terminal already applied by
+ * the server's `withUnlock`: `unlockedTier`, then `clientHostTier`), or the user's raise for its
+ * identity key (`raised`, the strictest one there is) when that is stricter. The approval check
+ * (`authorize`), the launch pre-check (`launchRefusal`), computer_list_apps' blocked marker and the
+ * settings page all end with this step (through `GrantView.tierFor`). A raise that is not stricter
+ * (one asking to lower or keep the built-in tier) changes nothing and is reported as
+ * `ignoredRaise`, for the `not_higher` log event.
  */
 export function effectiveTier(builtIn: TierMatch, raised: Tier | null): { tier: TierMatch; ignoredRaise: boolean } {
   if (raised === null) return { tier: builtIn, ignoredRaise: false };
@@ -224,7 +300,7 @@ export function classifyApp(appPath: string, ownPids: number[], pid?: number, pa
   if (pid !== undefined && ownPids.includes(pid)) return { tier: "blocked", why: OWN_PROCESS_WHY };
   const stems = [executableStem(appPath), ...(originalName ? [executableStem(originalName)] : [])];
   const match = builtInGroup(stems, [packageFamily ?? packageFamilyFromPath(appPath)]);
-  return match ? { tier: match.tier, why: match.group.why } : { tier: "normal", why: null };
+  return match ? { tier: match.tier, why: match.group.why, groups: match.groups } : { tier: "normal", why: null };
 }
 
 /** An executable's file name without `.exe`, lower case, as the built-in tiers list it. */
@@ -235,14 +311,15 @@ function executableStem(file: string): string {
 /**
  * Ticket 111: the one matching rule of the built-in tiers (`classifyApp`, `builtInTierOf`): the
  * first group, blocked before high, that lists one of `stems` as an executable or one of
- * `families` as a package family (compared without regard to case).
+ * `families` as a package family (compared without regard to case). Terminal-unlock review fix:
+ * `groups` are all the groups of that tier that list one, `group` first.
  */
-function builtInGroup(stems: string[], families: (string | null | undefined)[]): { tier: "blocked" | "high"; group: TierGroup } | null {
+function builtInGroup(stems: string[], families: (string | null | undefined)[]): { tier: "blocked" | "high"; group: TierGroup; groups: BuiltInGroupId[] } | null {
   const known = families.filter((family): family is string => typeof family === "string").map((family) => family.toLowerCase());
   const inGroup = (group: TierGroup) => stems.some((stem) => group.executables.includes(stem)) || known.some((family) => (group.packageFamilies ?? []).includes(family));
   for (const tier of ["blocked", "high"] as const) {
-    const group = BUILT_IN_TIERS[tier].find(inGroup);
-    if (group) return { tier, group };
+    const matched = BUILT_IN_TIERS[tier].filter(inGroup);
+    if (matched[0]) return { tier, group: matched[0], groups: matched.map((group) => group.id) };
   }
   return null;
 }
@@ -251,6 +328,8 @@ function builtInGroup(stems: string[], families: (string | null | undefined)[]):
 export interface BuiltInTierInfo {
   tier: "blocked" | "high";
   group: BuiltInGroupId;
+  /** Terminal-unlock review fix: every group of `tier` it matches, `group` first (`TierMatch.groups`). */
+  groups: readonly BuiltInGroupId[];
   /** The group's English `why`. */
   why: string;
 }
@@ -275,7 +354,7 @@ export function builtInTierOf(appId: string, name: string): BuiltInTierInfo | nu
     families.push(packageFamilyFromPath(name));
   }
   const match = builtInGroup(stems, families);
-  return match ? { tier: match.tier, group: match.group.id, why: match.group.why } : null;
+  return match ? { tier: match.tier, group: match.group.id, groups: match.groups, why: match.group.why } : null;
 }
 
 export function tierOf(appPath: string, ownPids: number[], pid?: number): Tier {
@@ -317,6 +396,26 @@ export function denialMessage(code: PolicyDenial["code"], appName: string): stri
 /** Ticket 91: the refusal of an app in the blocked tier, saying why it is there. */
 export function blockedMessage(appName: string, why: string): string {
   return `${appName} is in the blocked tier (${why}), so it can never be operated or approved. Report this to the user instead of retrying.`;
+}
+
+/**
+ * Terminal-unlock ticket 01: the refusal of an unlockable app still blocked (`unlock: available`):
+ * why it is blocked, and that the user can unlock it on the settings page.
+ */
+export function unlockableBlockedMessage(appName: string, why: string): string {
+  return `${appName} is in the blocked tier (${why}), so it cannot be operated or approved. The user can unlock it on the Deskpass settings page. Report this to the user instead of retrying.`;
+}
+
+/**
+ * Terminal-unlock ticket 05: the refusal of the Windows Terminal process this AI client runs in
+ * (`clientHost: "this"`), and of every unlocked Windows Terminal while that could not be told
+ * (`clientHost: "unknown"`).
+ */
+export function clientHostBlockedMessage(appName: string, host: "this" | "unknown"): string {
+  if (host === "this") {
+    return `${appName} is in the blocked tier (${CLIENT_HOST_WHY}), so its windows cannot be operated or approved, even when the user unlocked Windows Terminal; other Windows Terminal processes can be. Report this to the user instead of retrying, and tell them that to let Deskpass operate this terminal they can run the AI client somewhere else, for example in VS Code's terminal.`;
+  }
+  return `${appName} is in the blocked tier (${CLIENT_HOST_UNKNOWN_WHY}), so the user's unlock of Windows Terminal does not count in this server session and no Windows Terminal window can be operated. Report this to the user instead of retrying; restarting the AI client starts a new server session, which checks again.`;
 }
 
 /** The refusal when the user left the approval dialog unanswered until it closed. */

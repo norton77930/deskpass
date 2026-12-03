@@ -7,6 +7,14 @@
   shortcut "Deskpass Settings" (or "Deskpass 設定", whichever language created it) and the program files in
   %LOCALAPPDATA%\Programs\Deskpass.
   %LOCALAPPDATA%\deskpass (settings, grants, logs) is kept unless -RemoveData is given.
+  The registry key HKCU\Software\Deskpass\UnlockFloor (the rollback floor of unlocks.json) is kept in every case, -RemoveData
+  included, on purpose: deleting it would let a saved grants.key and unlocks.json pair be put back after a reinstall. A kept
+  floor does not break a reinstall. To delete it yourself: reg delete "HKCU\Software\Deskpass\UnlockFloor" /f
+  The agent skill <Claude Code config folder>\skills\deskpass is removed only when it holds the Deskpass marker file
+  (.deskpass-skill.json, managedBy "deskpass") that install.ps1 puts there; a folder of that name without a valid marker is
+  kept and the reason is shown. The config folder is CLAUDE_CONFIG_DIR when that is set, else %USERPROFILE%\.claude, the same
+  rule as install.ps1 (a fully qualified path only). A problem in this step (a folder another process is using, a bad path)
+  only warns; the rest of the uninstall carries on.
   The folder of the old name, %LOCALAPPDATA%\computer-use-mcp, is never touched.
   Before deleting, every path is checked to be exactly the expected one; if not, it stops.
 
@@ -15,11 +23,13 @@
   zh-TW, zh-HK, zh-MO or any zh-Hant gives Traditional Chinese, and everything else gives English.
 
 .PARAMETER RemoveData
-  Also deletes %LOCALAPPDATA%\deskpass (settings, grants and logs are gone).
+  Also deletes %LOCALAPPDATA%\deskpass (settings, grants and logs are gone). It does not delete the registry key
+  HKCU\Software\Deskpass\UnlockFloor; the script says so and how to delete it by hand.
 
 .PARAMETER SkipShellIntegration
   For tests only: does not remove the MCP registration or the shortcut, it only handles the program files and folders.
-  Do not use it for a normal uninstall.
+  With LOCALAPPDATA redirected, CLAUDE_CONFIG_DIR (or USERPROFILE) must be redirected too: the agent skill step also deletes
+  from the Claude Code config folder, which this switch does not skip. Do not use it for a normal uninstall.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\uninstall.ps1"
@@ -46,12 +56,16 @@ $Messages = @{
     mcpNoClaude      = "claude was not found on PATH. If it was ever registered, run this yourself: claude mcp remove --scope user deskpass"
     shortcutRemoved  = "Deleted the Start menu shortcut '{0}'."
     shortcutOtherRemoved = "Deleted the Start menu shortcut made in the other language."
+    skillRemoved     = "Deleted the Deskpass agent skill {0}."
+    skillKept        = "Kept {0}: it has no Deskpass marker, so it was not installed by Deskpass."
+    skillRemoveFailed = "The agent skill for Claude Code could not be removed ({0}); it was left as it is. The rest of the uninstall is not affected."
     programRemoved   = "Deleted the program files {0}."
     programLocked    = "Some program files could not be deleted ({0}); most likely your AI client (Claude Code, CodeBuddy, Cursor, ...) is still using Deskpass."
     programNotFound  = "No program files found at {0} (they may already be deleted)."
     dataRemoved      = "Deleted the settings and logs {0}."
     dataLocked       = "Some data could not be deleted ({0})."
     dataKept         = "Kept the settings and logs {0} (add -RemoveData to delete them too)."
+    floorKept        = "Kept the registry key HKCU\Software\Deskpass\UnlockFloor on purpose (it stops an old unlock record from being put back). To delete it yourself: {0}"
     notFullyRemoved  = "Not everything was deleted: {0}. Close your AI client (Claude Code, CodeBuddy, Cursor, ...) and the Deskpass settings page, then run uninstall.ps1 again."
     listSeparator    = ", "
     done             = "Uninstall complete."
@@ -66,12 +80,16 @@ $Messages = @{
     mcpNoClaude      = "PATH 上找不到 claude。如果曾經註冊過,請自己執行:claude mcp remove --scope user deskpass"
     shortcutRemoved  = "已刪除開始功能表捷徑「{0}」。"
     shortcutOtherRemoved = "已刪除另一種語言建立的開始功能表捷徑。"
+    skillRemoved     = "已刪除 Deskpass agent skill {0}。"
+    skillKept        = "保留 {0}:裡面沒有 Deskpass 標記,不是 Deskpass 裝的。"
+    skillRemoveFailed = "無法移除 Claude Code 的 agent skill({0}),已保持原狀。其餘的解除安裝不受影響。"
     programRemoved   = "已刪除程式檔 {0}。"
     programLocked    = "有些程式檔刪不掉({0}):多半是你的 AI client(Claude Code、CodeBuddy、Cursor 等)還在使用 Deskpass。"
     programNotFound  = "沒有找到程式檔 {0}(可能已經刪除)。"
     dataRemoved      = "已刪除設定與日誌 {0}。"
     dataLocked       = "有些資料刪不掉({0})。"
     dataKept         = "保留設定與日誌 {0}(要一併刪除請加 -RemoveData)。"
+    floorKept        = "刻意保留登錄機碼 HKCU\Software\Deskpass\UnlockFloor(它讓舊的解除紀錄不能被放回去)。要自己刪除請執行:{0}"
     notFullyRemoved  = "還沒刪乾淨:{0}。請關閉你的 AI client(Claude Code、CodeBuddy、Cursor 等)和 Deskpass 設定網頁後,再執行一次 uninstall.ps1。"
     listSeparator    = "、"
     done             = "解除安裝完成。"
@@ -151,10 +169,38 @@ $serverPath = Join-Path $programDir "dist\index.js"
 function Assert-Expected([string]$path, [string]$expectedParent, [string]$expectedLeaf) {
   $full = [System.IO.Path]::GetFullPath($path).TrimEnd('\')
   $parent = [System.IO.Path]::GetFullPath($expectedParent).TrimEnd('\')
-  if ((Split-Path -Parent $full) -ine $parent -or (Split-Path -Leaf $full) -ine $expectedLeaf -or $full -match 'computer-use-mcp') {
+  # The old-name folder is %LOCALAPPDATA%\computer-use-mcp itself; the name elsewhere in the path (a folder above LOCALAPPDATA) is fine.
+  $oldNameDir = Join-Path $localAppData "computer-use-mcp"
+  $underOldName = ($full -ieq $oldNameDir) -or $full.StartsWith("$oldNameDir\", [System.StringComparison]::OrdinalIgnoreCase)
+  if ((Split-Path -Parent $full) -ine $parent -or (Split-Path -Leaf $full) -ine $expectedLeaf -or $underOldName) {
     Fail (Msg "unexpectedPath" $full $parent $expectedLeaf)
   }
   return $full
+}
+
+# Claude Code config folder, decided the same way as in install.ps1: CLAUDE_CONFIG_DIR, else USERPROFILE\.claude, and only a fully
+# qualified path counts (a relative one, \path or C:path would resolve against the current directory, which is changed below and
+# is not the one install.ps1 ran in). Called inside the try of the skill step, so a bad value is only a warning.
+# The next three definitions ($skillMarkerName, Get-ClaudeConfigDir, Test-OwnSkillFolder) are repeated in install.ps1 and uninstall.ps1; change them together
+# (each script must run on its own, so they are not shared; test/install-script.test.ts checks that the two copies are identical).
+$skillMarkerName = ".deskpass-skill.json"
+function Get-ClaudeConfigDir {
+  $dir = $null
+  if ($env:CLAUDE_CONFIG_DIR) { $dir = $env:CLAUDE_CONFIG_DIR }
+  elseif ($env:USERPROFILE) { $dir = Join-Path $env:USERPROFILE ".claude" }
+  if (-not $dir -or $dir -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)') { return $null }
+  return [System.IO.Path]::GetFullPath($dir)
+}
+
+# True when the folder is a real one (not a junction or symlink) whose marker file says managedBy = deskpass. Unreadable counts as no.
+function Test-OwnSkillFolder($item) {
+  if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $false }
+  try {
+    $marker = [System.IO.File]::ReadAllText((Join-Path $item.FullName $skillMarkerName)) | ConvertFrom-Json
+    return ($marker.managedBy -ceq "deskpass")
+  } catch {
+    return $false
+  }
 }
 
 # This script may sit inside the folder it deletes: leave it first, otherwise the folder cannot be deleted because it is the current directory.
@@ -192,6 +238,33 @@ if (-not $SkipShellIntegration) {
   }
 }
 
+# ---- Agent skill in the Claude Code config folder ------------------------------------------------------
+# Deleted only when it is a real folder (not a junction or symlink, which could lead anywhere) whose marker says managedBy = deskpass.
+# The folder is renamed aside first and the renamed copy is deleted: when another process is using it the rename fails as a whole and
+# the folder, the marker included, stays (deleting in place would remove the files, marker first or last, and then fail on the folder).
+# Whatever goes wrong in this step is only a warning; the program files below are still removed.
+try {
+  $configDir = Get-ClaudeConfigDir
+  if ($configDir) {
+    $skillsDir = Join-Path $configDir "skills"
+    $skillTarget = Join-Path $skillsDir "deskpass"
+    $existing = Get-Item -LiteralPath $skillTarget -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+      if (Test-OwnSkillFolder $existing) {
+        $asideName = ".deskpass-skill-old-" + [DateTime]::Now.Ticks
+        Rename-Item -LiteralPath $skillTarget -NewName $asideName
+        # The skill is gone under its own name now; a renamed copy that cannot be deleted is swept by the next install.
+        Remove-Item -LiteralPath (Join-Path $skillsDir $asideName) -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host (Msg "skillRemoved" $skillTarget)
+      } else {
+        Write-Host (Msg "skillKept" $skillTarget) -ForegroundColor Yellow
+      }
+    }
+  }
+} catch {
+  Write-Host (Msg "skillRemoveFailed" $_.Exception.Message) -ForegroundColor Yellow
+}
+
 # ---- Program files -------------------------------------------------------------------------------------
 if (Test-Path -LiteralPath $programDir) {
   $programDir = Assert-Expected $programDir (Join-Path $localAppData "Programs") "Deskpass"
@@ -218,6 +291,8 @@ if ($RemoveData) {
       Write-Host (Msg "dataLocked" $_.Exception.Message) -ForegroundColor Yellow
     }
   }
+  # The unlock floor in the registry is not data this script deletes: say so, and how to delete it by hand.
+  Write-Host (Msg "floorKept" 'reg delete "HKCU\Software\Deskpass\UnlockFloor" /f')
 } elseif (Test-Path -LiteralPath $dataDir) {
   Write-Host (Msg "dataKept" $dataDir)
 }

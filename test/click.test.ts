@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { imageToWindow } from "../src/scaler.ts";
-import { connectServer, textContent, type Harness } from "./harness.ts";
+import { connectServer, textContent, unlabelledText, type Harness } from "./harness.ts";
 
 test("image coordinates convert by the ratio of physical size to image size", () => {
   assert.deepEqual(imageToWindow(100, 50, 400, 200, 200, 100), { x: 200, y: 100 });
@@ -427,7 +427,7 @@ async function pointClick(extra: Record<string, unknown>, answer: { result?: unk
     await harness.finish();
     const requests = (await harness.requests()) as Logged[];
     const order = requests.map((entry) => entry.method ?? "");
-    return { result, text: textContent(result), sent: requests.filter((entry) => entry.method === "click"), order: order.slice(order.lastIndexOf("capture_window") + 1), calls: await toolCalls(harness) };
+    return { result, text: unlabelledText(result), sent: requests.filter((entry) => entry.method === "click"), order: order.slice(order.lastIndexOf("capture_window") + 1), calls: await toolCalls(harness) };
   } finally {
     await harness.close();
   }
@@ -474,7 +474,7 @@ test("ticket 141: a right click, a double click and held modifiers at a point ar
     assert.equal(result.isError, true);
     assert.equal(codeOf(result), "background_unavailable", `${JSON.stringify(extra)}: ${text}`);
     assert.ok(text.includes(RETRY), text);
-    assert.deepEqual(result.structuredContent, { reason: "needs_pointer", recommended: "foreground" });
+    assert.deepEqual(result.structuredContent, { reason: "needs_pointer", recommended: "foreground", sent: false, outcome: "not_performed" });
     assert.equal(sent.length, 0);
     for (const method of ["overlay_show", "activate_window", "click"]) assert.ok(!order.includes(method), `${method}: ${order.join(", ")}`);
     assert.equal(calls[0]?.reason, "needs_pointer");
@@ -486,7 +486,7 @@ test("ticket 141: the helper's no_element_at_point reaches the model with its me
   const message = `No element that can be acted on was found at that point of the target window, so the click cannot be delivered in the background; nothing was sent. ${RETRY}.`;
   const { result, text, calls } = await pointClick({}, { error: { code: "background_unavailable", message, data: { reason: "no_element_at_point", recommended: "foreground", input_sent: false } } });
   assert.equal(text, `background_unavailable\n${message}`);
-  assert.deepEqual(result.structuredContent, { reason: "no_element_at_point", recommended: "foreground" });
+  assert.deepEqual(result.structuredContent, { reason: "no_element_at_point", recommended: "foreground", sent: false, outcome: "not_performed" });
   assert.equal(calls[0]?.result, "background_unavailable");
   assert.equal(calls[0]?.reason, "no_element_at_point");
 });
@@ -494,7 +494,7 @@ test("ticket 141: the helper's no_element_at_point reaches the model with its me
 test("ticket 141: a minimized window in background delivery is background_unavailable (minimized): no overlay, activation or input", async () => {
   const { result, text, order, sent } = await pointClick({}, undefined, { ...demo, minimized: true });
   assert.equal(codeOf(result), "background_unavailable", text);
-  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground" });
+  assert.deepEqual(result.structuredContent, { reason: "minimized", recommended: "foreground", sent: false, outcome: "not_performed" });
   assert.equal(sent.length, 0);
   for (const method of ["overlay_show", "activate_window"]) assert.ok(!order.includes(method), order.join(", "));
 });

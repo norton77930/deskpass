@@ -350,6 +350,21 @@ test("with no authenticated request for the idle time, the server stops and remo
   }
 });
 
+test("an authenticated request still being answered keeps the server from stopping when idle, however long its helper takes", async () => {
+  // The page's status reads the unlock floor through the helper; here that answer takes longer than the idle time.
+  const c = await makeCase({ handlers: { unlock_floor: [{ result: { floor: 0 }, delayMs: 900 }] } });
+  try {
+    const result = await c.launch({ idleMs: 300 });
+    assert.ok(result.started);
+    const { server } = result;
+    const { cookie } = await exchange(c.opened[0] ?? "");
+    assert.equal((await send(server.port, "/api/status", { headers: { cookie } })).status, 200, "answered, not cut off");
+    await Promise.race([server.closed, delay(5_000).then(() => assert.fail("the server did not stop once idle"))]);
+  } finally {
+    await c.close();
+  }
+});
+
 test("ticket 132: the idle stop waits 3 minutes, past a background tab's throttled poll (about once a minute), and the page polls at once when it is shown again", async () => {
   assert.equal(SETTINGS_IDLE_MS, 180_000);
   assert.ok(SETTINGS_IDLE_MS >= 2 * 60_000 + SETTINGS_POLL_MS, "two throttled polls fit in the idle time");
@@ -481,7 +496,8 @@ test("the App list: grants, raises and the newest seven log days, each app once,
     ]);
     const byName = new Map(apps.map((app) => [app.name, app]));
     assert.equal(byName.get("檔案總管")?.why, "檔案總管：能開啟、搬移與刪除你的檔案，所以內建為高風險。");
-    assert.equal(byName.get("終端機")?.why, "終端機與命令列：能執行任何程式，所以內建為封鎖。");
+    // Terminal-unlock ticket 03: the Store Windows Terminal is the app the user can unlock, and its why says so.
+    assert.equal(byName.get("終端機")?.why, SETTINGS_TEXT.why.unlockable);
     assert.equal(byName.get("Notes")?.why, "你把它設為高風險（內建是一般）。");
     assert.equal(byName.get("Demo App")?.why, "一般 App。你在詢問視窗按過「永遠允許」，所以不再詢問。");
     assert.deepEqual(
@@ -490,10 +506,11 @@ test("the App list: grants, raises and the newest seven log days, each app once,
     );
     assert.deepEqual(byName.get("終端機")?.builtIn, { tier: "blocked", label: "終端機與命令列" });
 
-    // Coexistence with a running MCP server: this helper is only asked to sign and to name apps; it
-    // never starts a session (the Esc hook) or shows the overlay.
+    // Coexistence with a running MCP server: this helper is only asked to sign, to name apps and
+    // (terminal-unlock review fix, round 2: unlocks.json missing) for the unlock floor; it never
+    // starts a session (the Esc hook) or shows the overlay.
     const methods = (await readFile(join(c.dir, "requests.log"), "utf8")).split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { method: string }).method);
-    assert.deepEqual([...new Set(methods)].sort(), ["grant_mac", "list_start_menu_apps", "ping"]);
+    assert.deepEqual([...new Set(methods)].sort(), ["grant_mac", "list_start_menu_apps", "ping", "unlock_floor"]);
   } finally {
     await c.close();
   }
@@ -1566,7 +1583,7 @@ test("ticket 126: a page reloaded while the confirm window is open finds the sam
     const id = String(reply.json?.id);
     // The reloaded page has only its cookie: the list tells it which confirm is open.
     const reloaded = (await appsOf(c)) as { confirm?: Record<string, unknown> | null };
-    assert.deepEqual(reloaded.confirm, { id, key: NOTES_KEY, state: "pending", message: SETTINGS_TEXT.change.restore.pending });
+    assert.deepEqual(reloaded.confirm, { id, key: NOTES_KEY, kind: "restore", state: "pending", message: SETTINGS_TEXT.change.restore.pending });
     assert.equal((await settled(tab, id)).state, "allowed");
     assert.equal(((await appsOf(c)) as { confirm?: unknown }).confirm, null, "a settled confirm is not offered to wait for");
     assert.equal((await confirmRequests(c.dir)).length, 1, "one confirm window");
@@ -1763,7 +1780,7 @@ test("open-source 01: with DESKPASS_LANG=en the App page, its App list and its l
     const byKey = new Map(apps.map((app) => [app.key, app]));
     assert.equal(byKey.get(EDGE_KEY)?.why, "Web browsers: they can sign in to your accounts and submit forms, so it is built in as High risk.");
     assert.deepEqual(byKey.get(EDGE_KEY)?.builtIn, { tier: "high", label: "Web browsers" });
-    assert.equal(byKey.get("package:microsoft.windowsterminal_8wekyb3d8bbwe")?.why, "Terminals and command lines: they can run any program, so it is built in as Blocked.");
+    assert.equal(byKey.get("package:microsoft.windowsterminal_8wekyb3d8bbwe")?.why, "Terminal: the AI can run any program in it, so it is built in as blocked. It is the one app you can unlock, for testing an agent in the terminal or recording a demonstration.");
     assert.equal(byKey.get(NOTES_KEY)?.why, "You set it to High risk (built in as Normal).");
     assert.equal(byKey.get(DEMO_KEY)?.publisher, "Contoso Ltd · signed");
     // App names, paths and keys are the apps' own; everything else the list says is English.

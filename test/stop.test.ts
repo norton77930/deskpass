@@ -108,11 +108,15 @@ test("declining the continue question stays stopped", async () => {
     await harness.client.callTool({ name: "computer_list_windows", arguments: {} });
     const first = await harness.client.callTool({ name: "computer_screenshot", arguments: { window_id: "5" } });
     const second = await harness.client.callTool({ name: "computer_screenshot", arguments: { window_id: "5" } });
+    const third = await harness.client.callTool({ name: "computer_screenshot", arguments: { window_id: "5" } });
     assert.equal(textContent(first).split(/\r?\n/)[0], "stopped_by_user");
     assert.match(textContent(first), /Do not call these tools again/);
     assert.match(textContent(first), /End this turn and tell the user/);
     assert.equal(textContent(second).split(/\r?\n/)[0], "stopped_by_user");
-    assert.equal(harness.elicitations.length, 2);
+    // Action-id ticket 05's stall hint would contradict "Do not call these tools again": a stop gets none.
+    assert.match(textContent(third), /Do not call these tools again/);
+    assert.doesNotMatch(textContent(third), /take a screenshot or read the UI tree/);
+    assert.equal(harness.elicitations.length, 3);
     assert.equal(harness.elicitations.every((message) => message.includes("要讓 AI 繼續嗎?")), true);
     const requests = await harness.requests();
     assert.equal(requests.some((entry) => (entry as { method?: string }).method === "capture_window"), false);
@@ -216,6 +220,8 @@ test("a tool call queued behind a prompt when Esc is pressed sends no input afte
     const pressed = await pressing;
     assert.match(textContent(pressed).split(/\r?\n/)[0] ?? "", /^(interrupted|stopped_by_user)$/);
     assert.match(textContent(pressed), /End this turn and tell the user/);
+    // A stop code's labels carry no advice that would contradict "End this turn".
+    assert.match(textContent(pressed).split(/\r?\n/).at(-1) ?? "", /^sent: (true|false), outcome: (not_performed|unknown)\.$/);
     const requests = (await harness.requests()).map(methodOf);
     const after = requests.slice(requests.indexOf("type_text") + 1);
     assert.deepEqual(after.filter((method) => INPUT_METHODS.has(method)), [], `input reached the helper after Esc: ${requests.join(", ")}`);
@@ -438,7 +444,8 @@ test("an interrupted answer without the end-this-turn instruction reaches the mo
     });
     try {
       const result = await harness.client.callTool({ name: "computer_press_key", arguments: { window_id: "5", key: "Return" } });
-      assert.equal(textContent(result), `interrupted\n${INTERRUPTED_MESSAGE}`, String(message));
+      // The message is the server's own, then the labels without advice: the message already says to end the turn.
+      assert.equal(textContent(result), `interrupted\n${INTERRUPTED_MESSAGE}\nsent: true, outcome: unknown.`, String(message));
     } finally {
       await harness.close();
     }

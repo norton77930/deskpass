@@ -36,6 +36,12 @@ export interface ToolCallEvent {
   action_summary: string | null;
   /** `ok`, or the failure's code. */
   result: string;
+  /** Action-id ticket 01: what a failed state-changing call (or batch step) left behind (`outcomeOf`); absent for a success and a failed read. */
+  outcome?: "not_performed" | "partial" | "unknown";
+  /** Action-id ticket 03: the call's `action_id` (only a valid one: its format leaves no room for content); absent for a call without one. */
+  action_id?: string;
+  /** Action-id ticket 03: with `action_id`, whether this call was answered from the record of an earlier call with that id instead of running. */
+  replayed?: boolean;
   /** Ticket 138: how the step's action was delivered, for a step that decided it; absent otherwise. */
   delivery?: "background" | "foreground";
   /** Ticket 138: the reason of a `background_unavailable` result; absent otherwise. */
@@ -122,6 +128,40 @@ export interface GrantMismatchEvent {
 
 export type GrantLogEvent = GrantInvalidEvent | GrantKeyLostEvent | GrantMismatchEvent;
 
+/**
+ * Terminal-unlock ticket 01: why unlocks.json, or one of its entries, unlocks nothing. For the
+ * whole file (`entry: "file"`): `unreadable` (not a version 1 unlocks file, or over its size
+ * limit), `not_signed` (no `file_mac`), `bad_mac` (a `file_mac` that does not verify), `rollback`
+ * (a lower generation than one this server accepted, or than the helper's floor in the registry),
+ * `key_lost` (the helper's key could not be unlocked), `floor_unavailable` (the helper could not
+ * read that floor, so a rollback could not be ruled out; logged once until it can again). For an entry (`entry: "unlock"`): `malformed` or `bad_mac`, either of which voids the
+ * whole file too (an unlock only loosens, so nothing in a file that does not verify counts), and
+ * `not_unlockable`, a verified entry for a key that is not on the unlockable list, which is ignored.
+ */
+export type UnlockInvalidReason = "malformed" | "bad_mac" | "not_signed" | "unreadable" | "rollback" | "key_lost" | "floor_unavailable" | "not_unlockable";
+
+/** Terminal-unlock ticket 01: unlocks.json, or an entry of it, does not count; logged once per reading of the file. */
+export interface UnlockInvalidEvent {
+  event: "unlock_invalid";
+  entry: "unlock" | "file";
+  /** The entry's app key (its first 300 characters), or null for the file or an entry without one. */
+  key: string | null;
+  reason: UnlockInvalidReason;
+}
+
+/**
+ * Terminal-unlock ticket 05: the processes this AI client runs under could not be read, so the
+ * Windows Terminal hosting it (if any) is unknown and no Windows Terminal unlock counts in this
+ * server session; logged once, when it was asked. `helper_error`: the helper's `process_ancestors`
+ * failed (`error`, its code, when it had one); `malformed`: its answer is not a chain;
+ * `incomplete`: the chain stops short of its end.
+ */
+export interface ClientHostUnknownEvent {
+  event: "client_host_unknown";
+  reason: "helper_error" | "malformed" | "incomplete";
+  error?: string;
+}
+
 /** Ticket 97: the clipboard's text was read: how many characters (code points) were returned, never the text. */
 export interface ClipboardReadEvent {
   event: "clipboard_read";
@@ -168,9 +208,37 @@ export interface TierRaiseRemovedEvent {
   path?: string;
 }
 
-export type SettingsChangeEvent = TierRaisedEvent | GrantRevokedEvent | TierRaiseRemovedEvent;
+/**
+ * Terminal-unlock ticket 03: an app the user unlocked on the settings page (the confirm window
+ * answered allow and unlocks.json was written), and one locked again (its unlock removed).
+ */
+export interface TierUnlockedEvent {
+  event: "tier_unlocked";
+  key: string;
+  path?: string;
+}
 
-export type LogEvent = ToolCallEvent | ApprovalEvent | GrantLogEvent | ClipboardReadEvent | TextReadEvent | SettingsChangeEvent;
+export interface TierRelockedEvent {
+  event: "tier_relocked";
+  key: string;
+  path?: string;
+}
+
+/**
+ * Terminal-unlock ticket 03: an unlock's confirm window that unlocked nothing: `cancelled` (Cancel,
+ * closing it, a stop), `timeout`, `changed` (already unlocked by the time of the write) or `failed`
+ * (the window could not be shown, or the write could not be made). An allowed one is `tier_unlocked`.
+ */
+export interface UnlockConfirmEvent {
+  event: "unlock_confirm";
+  key: string;
+  path?: string;
+  result: "cancelled" | "timeout" | "changed" | "failed";
+}
+
+export type SettingsChangeEvent = TierRaisedEvent | GrantRevokedEvent | TierRaiseRemovedEvent | TierUnlockedEvent | TierRelockedEvent | UnlockConfirmEvent;
+
+export type LogEvent = ToolCallEvent | ApprovalEvent | GrantLogEvent | UnlockInvalidEvent | ClientHostUnknownEvent | ClipboardReadEvent | TextReadEvent | SettingsChangeEvent;
 
 /** What every line has before the event's own fields. */
 interface Stamped {

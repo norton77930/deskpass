@@ -2,8 +2,9 @@ import { open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { LOG_MAX_BYTES } from "./config.ts";
 import type { GrantVerdict, GrantView } from "./grants.ts";
-import { builtInTierOf, packageFamilyFromPath, RAISED_WHY, TIER_RANK, type Tier } from "./policy.ts";
+import { builtInTierOf, packageFamilyFromPath, RAISED_WHY, TIER_RANK, UNLOCKABLE, unlockedTier, type Tier } from "./policy.ts";
 import { fill, SETTINGS_TEXT, type SettingsText } from "./settings-strings.ts";
+import type { UnlockView } from "./unlocks.ts";
 
 /**
  * Ticket 112: the settings page's App list, "Used by the AI" (spec-deskpass, contents of the App table): the apps of
@@ -191,7 +192,8 @@ function comparable(text: string): string {
 }
 
 export type AlwaysAllow = "yes" | "no" | "na";
-export type TierSource = "default" | "builtIn" | "user";
+/** Terminal-unlock ticket 03: `unlocked`, an app the user unlocked from its built-in blocked tier. */
+export type TierSource = "default" | "builtIn" | "user" | "unlocked";
 
 /** One row of the App table, as `/api/apps` sends it. */
 export interface SettingsApp {
@@ -216,6 +218,14 @@ export interface SettingsApp {
    * clears it too. Null when it has none.
    */
   raised: "high" | "blocked" | null;
+  /**
+   * Terminal-unlock ticket 03: for an app on the unlockable list blocked for its group's reason,
+   * `available` while unlocks.json does not unlock it and `in_force` while it does (`unlockedTier`);
+   * null for any other app.
+   */
+  unlock: "available" | "in_force" | null;
+  /** When the unlock in force was made (ISO), or null. */
+  unlockedAt: string | null;
 }
 
 /** The grants file's state as the page shows it: `message` is null when there is nothing to say. */
@@ -238,8 +248,11 @@ export function grantsState(verdict: GrantVerdict, T: SettingsText = SETTINGS_TE
  * without one last, the same time (or none) by name, compared lower-cased. Ticket 133: only these
  * apps are rows; the Start Menu (`menu`) gives them their names. Their sentences are in the language of `T`.
  * A use whose app has a raise under its prior key counts for that key's row, the raise that is in force.
+ * Terminal-unlock ticket 03: an app of the unlockable list the Start Menu lists (installed) is a row
+ * whether or not the AI used it, and `unlocks` (none unlocked without it) applies before the raises,
+ * as the approval check applies them.
  */
-export async function appRows(view: GrantView, logged: LoggedUse[], menu: StartMenu, T: SettingsText = SETTINGS_TEXT): Promise<SettingsApp[]> {
+export async function appRows(view: GrantView, logged: LoggedUse[], menu: StartMenu, T: SettingsText = SETTINGS_TEXT, unlocks?: UnlockView): Promise<SettingsApp[]> {
   const { names } = menu;
   const { grants, raised } = view.entries();
   const found = new Map<string, string | null>();
@@ -252,6 +265,7 @@ export async function appRows(view: GrantView, logged: LoggedUse[], menu: StartM
   for (const raise of raised) add(raise.key, null);
   const rowKey = (use: LoggedUse) => (use.priorKey !== undefined && raised.some((entry) => entry.key === use.priorKey) ? use.priorKey : use.key);
   for (const use of logged) add(rowKey(use), use.path);
+  for (const { family } of UNLOCKABLE) if (names.byFamily.has(family) || names.byKey.has(`package:${family}`)) add(`package:${family}`, null);
 
   const lastLogged = new Map<string, number>();
   for (const use of logged) {
@@ -264,15 +278,18 @@ export async function appRows(view: GrantView, logged: LoggedUse[], menu: StartM
   for (const [key, appPath] of found) {
     const grant = grants.find((entry) => entry.key === key);
     const builtIn = builtInTierOf(key, appPath ?? "");
-    const tier = await view.tierFor(key, builtIn ? { tier: builtIn.tier, why: builtIn.why } : { tier: "normal", why: null });
-    const source: TierSource = tier.why === RAISED_WHY ? "user" : builtIn ? "builtIn" : "default";
+    const unlocked = unlockedTier(builtIn ? { tier: builtIn.tier, why: builtIn.why, groups: builtIn.groups } : { tier: "normal", why: null }, key, unlocks?.unlocked(key) ?? false);
+    const tier = await view.tierFor(key, unlocked);
+    const source: TierSource = tier.why === RAISED_WHY ? "user" : tier.unlock === "in_force" ? "unlocked" : builtIn ? "builtIn" : "default";
+    const unlockedAt = unlocked.unlock === "in_force" ? (unlocks?.entries().find((entry) => entry.key === key)?.created_at ?? null) : null;
     const signed = key.startsWith("signer:") || key.startsWith("package:");
     const granted = view.granted(key);
     const alwaysAllow: AlwaysAllow = tier.tier !== "normal" || !signed ? "na" : granted ? "yes" : "no";
     const times = [grant ? Date.parse(grant.last_used_at) : Number.NaN, lastLogged.get(key) ?? Number.NaN].filter(Number.isFinite);
     const lastMs = times.length > 0 ? Math.max(...times) : null;
     const userRaise = raisedTier(raised, key);
-    const why = whyText(T, tier.tier, source, builtIn, granted, signed);
+    const why =
+      source === "unlocked" ? fill(T.why.unlocked, { time: localDateTime(unlockedAt) }) : source !== "user" && unlocked.unlock === "available" ? T.why.unlockable : whyText(T, tier.tier, source, builtIn, granted, signed);
     rows.push({
       key,
       name: displayName(names, key, appPath, grant?.display_name ?? null),
@@ -286,6 +303,8 @@ export async function appRows(view: GrantView, logged: LoggedUse[], menu: StartM
       builtIn: builtIn ? { tier: builtIn.tier, label: T.builtInTiers[builtIn.group].label } : null,
       grantCreatedAt: granted && grant ? grant.created_at : null,
       raised: userRaise,
+      unlock: unlocked.unlock ?? null,
+      unlockedAt,
       lastMs,
     });
   }
@@ -298,6 +317,14 @@ export async function appRows(view: GrantView, logged: LoggedUse[], menu: StartM
     return left < right ? -1 : left > right ? 1 : 0;
   });
   return rows.map(({ lastMs: _lastMs, ...row }) => row);
+}
+
+/** Terminal-unlock ticket 03: an ISO time as the local `YYYY-MM-DD HH:MM` (the machine's zone, which is the browser's), or "" when there is none. */
+function localDateTime(iso: string | null): string {
+  const date = new Date(iso ?? "");
+  if (Number.isNaN(date.getTime())) return "";
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
 }
 
 /** Ticket 125: the highest raise (`high` or `blocked`) grants.json has for `key`, in force or not; null when none. */
