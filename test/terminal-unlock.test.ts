@@ -4,7 +4,7 @@ import { readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ASK_USER_DIALOG_MS } from "../src/config.ts";
-import { approvalAnswers, connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
+import { approvalAnswers, connectServer, logEvents, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Terminal-unlock ticket 01: a valid unlock record in unlocks.json (beside grants.json, signed
 // with the same helper key and generation rules, never read by an older Deskpass) moves the Store
@@ -182,21 +182,9 @@ test("review fix: a process with the Store Windows Terminal's package identity w
   }
 });
 
-/** Today's events of `kinds` in the case's log, without their time and session. */
+/** The events of `kinds` in the case's log, without their time and session. */
 async function logged(harness: Harness, ...kinds: string[]): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  let raw = "";
-  try {
-    raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  } catch {
-    return [];
-  }
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => kinds.includes(event.event as string))
+  return (await logEvents(harness, ...kinds))
     .map(({ time: _time, session: _session, ...rest }) => rest);
 }
 

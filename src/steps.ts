@@ -69,7 +69,7 @@ function labelsOf(failure: StepFailure) {
   return { sent: failure.sent, outcome: outcomeOf(failure) };
 }
 
-/** What the model is told to do after each outcome; the end of a labelled failure's last text line (`outcomeLine`). */
+/** What the model is told to do after each outcome; the end of the outcome line (`outcomeLine`) of a labelled failure. */
 const OUTCOME_ADVICE: Record<Outcome, string> = {
   not_performed: "nothing was sent; the call can be repeated.",
   partial: "only part of the input was sent; look at the window before acting again.",
@@ -80,13 +80,26 @@ const OUTCOME_ADVICE: Record<Outcome, string> = {
  * Live finding L1: Claude Code shows the model only the text of an `isError` result, so the labels
  * of a failed state-changing call are also a line at the end of its text (the stall hint, when there
  * is one, comes after it), with what to do about them. A code whose own message already says what to
- * do instead (stop, report to the user, resend unchanged: `NO_STALL_HINT_CODES`, the codes the stall
- * hint leaves alone for the same reason) keeps the labels and gets no advice, which would contradict it.
+ * do instead (stop, report to the user, resend unchanged, pick the window again) keeps the labels and
+ * gets no advice, which would contradict it: `givesNoAdvice`.
  */
 function outcomeLine(failure: StepFailure): string {
   const labels = labelsOf(failure);
   const line = `sent: ${labels.sent}, outcome: ${labels.outcome}`;
-  return NO_STALL_HINT_CODES.has(failure.code) ? `${line}.` : `${line} - ${OUTCOME_ADVICE[labels.outcome]}`;
+  return givesNoAdvice(failure) ? `${line}.` : `${line} - ${OUTCOME_ADVICE[labels.outcome]}`;
+}
+
+/**
+ * Action-id follow-ups ticket 04: the failures whose outcome line has no advice after the labels. Not
+ * the codes of `NO_STALL_HINT_CODES` alone: those, and `app_changed` (the message asks to pick the
+ * window again), and a `password_field` that sent nothing (the message asks the user to type it).
+ * Both of these are still counted by the stall hint. A `password_field` that sent part of the input
+ * keeps the advice to look at the window.
+ */
+const NO_ADVICE_CODES: ReadonlySet<string> = new Set([...NO_STALL_HINT_CODES, "app_changed"]);
+
+function givesNoAdvice(failure: Pick<StepFailure, "code" | "sent">): boolean {
+  return NO_ADVICE_CODES.has(failure.code) || (failure.code === "password_field" && !failure.sent);
 }
 
 /** A failure the step's own code produced; the step runner settles `sent` (`sentInput`). */
@@ -102,8 +115,8 @@ export function done(text: string, more: Omit<StepSuccess, "ok" | "text"> = {}):
 
 /**
  * Codes the helper only answers before it sends any input: a refusal of the target (covered, off
- * screen, a dialog open, gone, not operable or unidentified), of the element (an action it does
- * not have, a tree the helper does not keep), or of the request itself.
+ * screen, a dialog open, gone, not operable, unidentified or now another app's), of the element (an
+ * action it does not have, a tree the helper does not keep), or of the request itself.
  */
 const REFUSED_BEFORE_INPUT: ReadonlySet<string> = new Set([
   "invalid_params",
@@ -117,6 +130,8 @@ const REFUSED_BEFORE_INPUT: ReadonlySet<string> = new Set([
   "no_ui_tree",
   // Ticket 138: a background action the helper could not deliver sends nothing.
   "background_unavailable",
+  // Action-id follow-ups ticket 04: the helper checks the window's app before any input.
+  "app_changed",
 ]);
 
 /**
@@ -231,4 +246,18 @@ export function renderReplay<T extends { content: readonly unknown[]; structured
     content: [{ type: "text" as const, text: `Replay: this is the earlier result of the call with action_id ${actionId}. It was not run again, and nothing was sent now.` }, ...result.content],
     ...(result.structuredContent === undefined ? {} : { structuredContent: { ...result.structuredContent, replayed: true } }),
   };
+}
+
+/**
+ * Action-id follow-up 03: a success (not `isError`) that carries `structuredContent` also carries
+ * all of its text blocks there, in order and joined with a newline, as `text`: Claude Code shows the
+ * model only a success's `structuredContent`. The text blocks and the other fields stay as they are;
+ * an error and a success without `structuredContent` are returned unchanged. Applied once, to every
+ * result the CallTool handler returns, after the result was logged and its `action_id` record kept:
+ * neither holds `text`, and a replay's `text` is made afresh from the replayed blocks, replay line first.
+ */
+export function withSuccessText<T extends { isError?: true; content: readonly { type: string; text?: string }[]; structuredContent?: Record<string, unknown> }>(result: T): T {
+  if (result.isError === true || result.structuredContent === undefined) return result;
+  const text = result.content.flatMap((block) => (block.type === "text" && typeof block.text === "string" ? [block.text] : [])).join("\n");
+  return { ...result, structuredContent: { ...result.structuredContent, text } };
 }

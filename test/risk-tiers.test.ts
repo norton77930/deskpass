@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BUILT_IN_TIERS, builtInTierOf, classifyApp } from "../src/policy.ts";
 import { SETTINGS_TEXT } from "../src/settings-strings.ts";
-import { approvalEvents, connectServer, textContent, type Harness } from "./harness.ts";
+import { approvalEvents, connectServer, logEvents, textContent, type Harness } from "./harness.ts";
 
 // Ticket 91: every app is in one tier: blocked (never operated, refused without asking), high
 // (asked, and allowed for this server session only) or normal (as before). The tier is decided by
@@ -41,17 +40,10 @@ function code(result: { content?: unknown }): string {
   return textContent(result).split(/\r?\n/)[0] ?? "";
 }
 
-/** Today's events of `kind` in the case's log. */
+/** The events of `kind` in the case's log. */
 async function events(harness: Harness, kind: "approval" | "tool_call"): Promise<Record<string, unknown>[]> {
   if (kind === "approval") return approvalEvents(harness);
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === kind);
+  return logEvents(harness, kind);
 }
 
 async function decisions(harness: Harness) {

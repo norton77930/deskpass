@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { test } from "node:test";
-import { approvalAnswers, connectServer, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
+import { approvalAnswers, connectServer, logEvents, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
 
 /** Live finding L1: a replay is told by its first text line; a success replay has no structuredContent to carry replayed: true. */
 const isReplay = (result: { content?: unknown }): boolean => textContent(result).startsWith("Replay: ");
@@ -73,14 +71,7 @@ function cancellable(harness: Harness, call: { name: string; arguments: Record<s
 }
 
 async function readToolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8").catch(() => "");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call");
+  return logEvents(harness, "tool_call");
 }
 
 /** Waits (bounded) until the helper has received `method`. */

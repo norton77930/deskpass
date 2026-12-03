@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { approvalEvents, connectServer, repoRoot, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
+import { approvalEvents, connectServer, logEvents, repoRoot, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
 
 /** Live finding L1: a replay is told by its first text line; a success replay has no structuredContent to carry replayed: true. */
 const isReplay = (result: { content?: unknown }): boolean => textContent(result).startsWith("Replay: ");
@@ -53,14 +53,7 @@ async function call(harness: Harness, request: { name: string; arguments: Record
 }
 
 async function readToolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8").catch(() => "");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call");
+  return logEvents(harness, "tool_call");
 }
 
 /** Waits (bounded) until the log has `count` tool_call lines and returns them. */
@@ -168,6 +161,44 @@ test("a replay of a failure keeps its structuredContent and adds replayed: true,
     assert.match(lines[0]!, /^Replay: /);
     assert.match(lines.at(-1)!, /^sent: true, outcome: unknown\b/);
     assert.equal(lines.slice(1).join("\n"), textContent(first));
+  } finally {
+    await harness.close();
+  }
+});
+
+// Action-id follow-up 03: a success's structuredContent carries its whole text as `text`. A replay of
+// one gets a `text` made from the replayed text (replay line first), not the stored one again.
+test("a replay of a success with structuredContent has text starting with the replay line, then the first text once, and replayed: true", async () => {
+  const tree = { result: { tree_id: "t1-aaaaa", window_title: "Demo", elements: [{ depth: 0, index: 1, role: "button", name: "OK", bounds: { x: 10, y: 40, width: 60, height: 20 }, states: [], actions: ["click", "invoke"] }] } };
+  const harness = await connectServer(options({}, { get_ui_tree: [tree], click: [{ result: { action: "invoke", waited_for_idle_ms: 500 } }, { result: {} }] }));
+  try {
+    await call(harness, { name: "computer_get_ui_tree", arguments: { window_id: "5" } });
+    const click = { name: "computer_click", arguments: { window_id: "5", element_index: 1, action_id: "s1" } };
+    const first = await call(harness, click);
+    const again = await call(harness, click);
+    assert.equal(await inputRequests(harness, "click"), 1);
+    assert.notEqual(first.isError, true, textContent(first));
+    assert.deepEqual(first.structuredContent, { waited_for_idle_ms: 500, text: textContent(first) });
+    assert.deepEqual(again.structuredContent, { waited_for_idle_ms: 500, replayed: true, text: textContent(again) });
+    const [line, ...rest] = String(again.structuredContent?.text).split("\n");
+    assert.match(line!, /^Replay: .*s1/);
+    assert.equal(rest.join("\n"), textContent(first));
+    const calls = await loggedCalls(harness, 3);
+    for (const logged of calls) assert.equal("text" in logged, false, "the log never records the text");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("errors and successes without structuredContent are as they were: no text field is added", async () => {
+  const unknown = { code: "input_failed", message: "The app did not respond; it may still perform the action later." };
+  const harness = await connectServer(options({}, { type_text: [{ result: {} }, { error: unknown }] }));
+  try {
+    const plain = await call(harness, TYPE());
+    assert.equal("structuredContent" in plain, false);
+    const failed = await call(harness, TYPE());
+    assert.equal(failed.isError, true);
+    assert.deepEqual(failed.structuredContent, { sent: true, outcome: "unknown" });
   } finally {
     await harness.close();
   }
@@ -328,6 +359,22 @@ test("a first call that performed nothing (not_performed) is not kept: the same 
     const again = await call(harness, TYPE({ action_id: "n1" }));
     assert.equal(again.isError, undefined, textContent(again));
     assert.equal(again.structuredContent?.replayed, undefined);
+    assert.equal(await inputRequests(harness, "type_text"), 2);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("app_changed is not_performed, so it is not kept either: the same action_id runs again", async () => {
+  const changed = { code: "app_changed", message: "The window now belongs to C:\\Apps\\other.exe, not the approved app, so nothing was sent." };
+  const harness = await connectServer(options({}, { type_text: [{ error: changed }, { result: {} }] }));
+  try {
+    const first = await call(harness, TYPE({ action_id: "c1" }));
+    assert.equal(textContent(first).split("\n")[0], "app_changed");
+    assert.deepEqual(first.structuredContent, { sent: false, outcome: "not_performed" });
+    const again = await call(harness, TYPE({ action_id: "c1" }));
+    assert.equal(again.isError, undefined, textContent(again));
+    assert.equal(isReplay(again), false);
     assert.equal(await inputRequests(harness, "type_text"), 2);
   } finally {
     await harness.close();

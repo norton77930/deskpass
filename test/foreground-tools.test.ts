@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, textContent, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 142: delivery_mode on the tools that only have a foreground path (seam A: the server with a
 // scripted helper). Default and "foreground" are today's behavior; "background" is
@@ -81,14 +80,7 @@ function code(result: { content?: unknown }): string {
 }
 
 async function toolCalls(harness: Harness, tool: string): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call" && event.tool === tool);
+  return (await logEvents(harness, "tool_call")).filter((event) => event.tool === tool);
 }
 
 type Tool = { name: string; inputSchema: { properties?: Record<string, { type?: string; enum?: string[] }>; required?: string[] } };

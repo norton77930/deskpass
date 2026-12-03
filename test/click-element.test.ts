@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 62: computer_click with element_index (seam A, the server with a scripted helper).
 
@@ -305,16 +304,9 @@ const RETRY = 'Retry this action with delivery_mode: "foreground"';
 
 type ToolResult = { content?: unknown; isError?: boolean; structuredContent?: unknown };
 
-/** The day's `tool_call` events of computer_click in `harness`'s log. */
+/** The `tool_call` events of computer_click in `harness`'s log. */
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call" && event.tool === "computer_click");
+  return (await logEvents(harness, "tool_call")).filter((event) => event.tool === "computer_click");
 }
 
 /** The helper requests after the tree was read (reading it shows the overlay too). */
@@ -454,7 +446,8 @@ test("ticket 140: a foreground the helper gave back is foreground_restored in th
   assert.notEqual(result.isError, true);
   assert.match(text, /^Background click \(toggle\): Toggled element \[2\] of tree t1-aaaaa; it now reads on\./);
   assert.match(text, /took the foreground during the action; it was given back to the window that had it/);
-  assert.deepEqual(result.structuredContent, { foreground_restored: true });
+  assert.deepEqual(result.structuredContent, { foreground_restored: true, text: textContent(result) });
+  assert.match(String(result.structuredContent?.text), /it was given back to the window that had it/);
   assert.equal(calls[0]?.foreground_restored, true);
   assert.equal(calls[0]?.delivery, "background");
 });
@@ -464,7 +457,8 @@ test("ticket 140: a restore that failed says the click completed and must not be
   const { result, text, calls } = await clickOnce({}, answer);
   assert.notEqual(result.isError, true);
   assert.match(text, /The click completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
-  assert.deepEqual(result.structuredContent, { restore_failed: true });
+  assert.deepEqual(result.structuredContent, { restore_failed: true, text: textContent(result) });
+  assert.match(String(result.structuredContent?.text), /could not be given back .*Do not repeat the action\./);
   assert.equal(calls[0]?.restore_failed, true);
 });
 
@@ -476,8 +470,10 @@ test("ticket 140: an app taking the foreground after a background click is repor
 test("ticket 140: how long a background click waited for the user is in the result, its structuredContent and the log", async () => {
   const { result, text, calls } = await clickOnce({}, { result: { action: "invoke", waited_for_idle_ms: 1200 } });
   assert.match(text, /waited 1200 ms \(waited_for_idle_ms\) for the user to stop typing and release the mouse/);
-  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 1200 });
+  // Action-id follow-up 03: a success with structuredContent also carries its whole text there, as Claude Code shows the model only that.
+  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 1200, text: textContent(result) });
   assert.equal(calls[0]?.waited_for_idle_ms, 1200);
+  assert.equal("text" in (calls[0] ?? {}), false, "the log never records the text");
   const foreground = await clickOnce({ delivery_mode: "foreground" }, { result: {} });
   assert.equal(foreground.result.structuredContent, undefined);
   assert.equal("waited_for_idle_ms" in (foreground.calls[0] ?? {}), false);

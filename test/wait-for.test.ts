@@ -119,7 +119,9 @@ test("window_appears is met by the first listed window whose title holds the tex
     assert.match(textContent(result), /^title: "Save As"$/m);
     assert.match(textContent(result), /^owner_window_id: 7$/m);
     assert.match(textContent(result), /^minimized: true$/m, "the same view as computer_list_windows: minimized windows count");
-    assert.deepEqual(result.structuredContent, { condition: "window_appears", met_after_ms: metAfter(result), window_id: "9" });
+    // Action-id follow-up 03: structuredContent.text holds the window list the text gives.
+    assert.deepEqual(result.structuredContent, { condition: "window_appears", met_after_ms: metAfter(result), window_id: "9", text: textContent(result) });
+    assert.match(String(result.structuredContent?.text), /^title: "Save As"$/m);
     assert.ok(metAfter(result) >= 300, `met_after_ms ${metAfter(result)} is after the 300 ms gap`);
     assert.deepEqual(await methods(harness), ["list_windows", "list_windows"], "only reads, and no get_window or approval");
     assert.equal(harness.elicitations.length, 0);
@@ -181,7 +183,7 @@ test("window_gone: a read that failed, or found the window open but not listed, 
     assert.notEqual(result.isError, true, textContent(result));
     assert.match(textContent(result), /window_gone/);
     assert.ok(metAfter(result) >= 1200, `met_after_ms ${metAfter(result)}: five reads, four gaps`);
-    assert.deepEqual(result.structuredContent, { condition: "window_gone", met_after_ms: metAfter(result) });
+    assert.deepEqual(result.structuredContent, { condition: "window_gone", met_after_ms: metAfter(result), text: textContent(result) });
     assert.deepEqual(await methods(harness), ["get_window", "get_window", "get_window", "get_window", "get_window"]);
     const asked = ((await harness.requests()) as { method?: string; params?: unknown }[]).filter((entry) => entry.method === "get_window").map((entry) => entry.params);
     assert.ok(asked.every((params) => JSON.stringify(params) === '{"window_id":"7"}'), "each read names only the window");

@@ -41,6 +41,13 @@ function describe(tool: Listed | undefined): string {
   return tool.description ?? "";
 }
 
+test("action-id follow-up 03: the tools whose success can carry structuredContent say it then has the whole text as its text field", async () => {
+  const tools = await listed();
+  for (const name of [...BACKGROUND_TOOLS, "computer_wait_for"]) {
+    assert.match(describe(tools.find((tool) => tool.name === name)), /structuredContent[^.]*\btext\b[^.]*whole text/, name);
+  }
+});
+
 test("ticket 147: a background-capable tool says its default, background_unavailable and its reasons, and the foreground retry", async () => {
   const tools = await listed();
   for (const name of BACKGROUND_TOOLS) {

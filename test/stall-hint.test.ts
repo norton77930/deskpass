@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
+import { connectServer, logEvents, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
 
 // Ticket 05 of action-id-idempotency: the same call failing with the same error three times in a row
 // gets a closing sentence in its error text (and every failure after), asking the model to change
@@ -199,6 +199,36 @@ test("action_in_progress (resend the same call later) is never hinted, and neith
   }
 });
 
+test("cancelled_before_dispatch (the client's own cancel of the same call) neither counts nor resets", async () => {
+  const harness = await connectServer(options({ type_text: repeat(3, PARTIAL) }));
+  try {
+    assert.equal(hintOf(await call(harness, TYPE())), undefined);
+    assert.equal(hintOf(await call(harness, TYPE())), undefined);
+    // Cancelled as soon as it is sent: the cancel reaches the server before the helper has answered
+    // the call's first question about the window, so before any input.
+    const controller = new AbortController();
+    const cancelled = harness.client.callTool(TYPE(), undefined, { signal: controller.signal }).then(
+      () => "returned",
+      () => "rejected",
+    );
+    controller.abort();
+    await harness.client.ping();
+    assert.equal(await cancelled, "rejected");
+    let results: unknown[] = [];
+    for (let attempt = 0; attempt < 200 && results.length < 3; attempt += 1) {
+      results = (await logEvents(harness, "tool_call")).map((line) => line.result);
+      if (results.length < 3) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.deepEqual(results, ["input_failed", "input_failed", "cancelled_before_dispatch"]);
+    const requests = (await harness.requests()).map((entry) => (entry as { method?: string }).method);
+    assert.equal(requests.filter((method) => method === "type_text").length, 2, "the cancelled call sent nothing");
+    // The cancelled call left the run as it was: the next failure is the third in a row.
+    assert.equal(hintOf(await call(harness, TYPE())), 3);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("a different call failing with a no-hint code resets the count", async () => {
   const elevated: FakeHandler = { result: { ...demo, elevated: true, helper_elevated: false } };
   const harness = await connectServer(options({ type_text: repeat(6, PARTIAL), get_window: [{ result: demo }, { result: demo }, elevated, ...windows(10)] }));
@@ -264,6 +294,86 @@ test("a succeeding batch resets the count", async () => {
     const ok = await call(harness, BATCH([TAB, TYPE_STEP]));
     assert.equal(ok.isError, undefined);
     assert.equal(hintOf(await call(harness, BATCH([TAB, TYPE_STEP]))), undefined);
+  } finally {
+    await harness.close();
+  }
+});
+
+// Action-id follow-ups ticket 04: app_changed and password_field end their text with the labels only
+// (no advice to repeat), and are still counted: the third identical failure in a row gets the hint.
+const APP_CHANGED: FakeHandler = { error: { code: "app_changed", message: "The window now belongs to C:\\Apps\\other.exe, not the approved app, so nothing was sent." } };
+const PASSWORD_NOT_SENT: FakeHandler = { error: { code: "password_field", message: "A password field, so no input was sent.", data: { input_sent: false } } };
+
+for (const [label, handler, code] of [
+  ["app_changed", APP_CHANGED, "app_changed"],
+  ["a password_field that sent nothing", PASSWORD_NOT_SENT, "password_field"],
+  ["a password_field that sent part of the input", { error: { code: "password_field", message: "Focus moved into a password field after character 4 of 10.", data: { input_sent: true, input_partial: true } } }, "password_field"],
+] as const) {
+  test(`${label} is counted: the third identical failure in a row is hinted, after the outcome line`, async () => {
+    const harness = await connectServer(options({ type_text: repeat(4, handler) }));
+    try {
+      const results: Result[] = [];
+      for (let attempt = 0; attempt < 4; attempt += 1) results.push(await call(harness, TYPE()));
+      assert.deepEqual(results.map(hintOf), [undefined, undefined, 3, 4]);
+      assert.deepEqual(results.map((result) => textContent(result).split("\n")[0]), [code, code, code, code]);
+      // The outcome line is the line before the hint, and the hint is the last line.
+      const lines = textContent(results[2]!).split("\n");
+      assert.match(lines.at(-2)!, /^sent: (true|false), outcome: \w+/);
+      assert.match(lines.at(-1)!, /times in a row/);
+    } finally {
+      await harness.close();
+    }
+  });
+}
+
+test("a batch whose failed step is app_changed or a password_field that sent nothing is counted too", async () => {
+  for (const handler of [APP_CHANGED, PASSWORD_NOT_SENT]) {
+    const harness = await connectServer(options({ press_key: repeat(6, { result: {} }), type_text: repeat(3, handler) }));
+    try {
+      const hints: (number | undefined)[] = [];
+      for (let attempt = 0; attempt < 3; attempt += 1) hints.push(hintOf(await call(harness, BATCH([TAB, TYPE_STEP]))));
+      assert.deepEqual(hints, [undefined, undefined, 3]);
+    } finally {
+      await harness.close();
+    }
+  }
+});
+
+// The two stall paths of the server that no test reached: a refusal made by the action_id layer
+// itself (`notRun`: here action_id_reused, a wrong-format id takes the same path) and a call to a
+// tool name the server does not have. Both are failures that count, and neither runs anything.
+test("action_id_reused, refused by the action_id layer, counts as a failure: the third identical refusal is hinted and nothing more is sent", async () => {
+  const harness = await connectServer(options({ type_text: repeat(4, { result: {} }) }));
+  try {
+    assert.equal((await call(harness, TYPE({ text: "a", action_id: "r1" }))).isError, undefined);
+    const hints: (number | undefined)[] = [];
+    let last: Result | undefined;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      last = await call(harness, TYPE({ text: "b", action_id: "r1" }));
+      assert.equal(textContent(last).split("\n")[0], "action_id_reused");
+      hints.push(hintOf(last));
+    }
+    assert.deepEqual(hints, [undefined, undefined, 3, 4]);
+    assert.equal(last?.isError, true);
+    assert.deepEqual(last?.structuredContent, { sent: false, outcome: "not_performed" });
+    const inputs = (await harness.requests()).filter((entry) => (entry as { method?: string }).method === "type_text");
+    assert.equal(inputs.length, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("a tool name the server does not have counts as a failure: the third identical call is hinted", async () => {
+  const harness = await connectServer(options({}));
+  try {
+    const hints: (number | undefined)[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const result = await call(harness, { name: "computer_no_such_tool", arguments: { window_id: "5" } });
+      assert.equal(result.isError, true);
+      assert.equal(textContent(result).split("\n")[0], "invalid_params");
+      hints.push(hintOf(result));
+    }
+    assert.deepEqual(hints, [undefined, undefined, 3, 4]);
   } finally {
     await harness.close();
   }

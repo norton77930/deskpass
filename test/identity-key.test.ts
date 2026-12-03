@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { approvalEvents, connectServer, repoRoot, textContent, type Harness } from "./harness.ts";
+import { approvalEvents, connectServer, logEvents, repoRoot, textContent, type Harness } from "./harness.ts";
 
 // Ticket 93: every approval check asks the helper who the app is (`app_identity`), cached by the
 // executable's path and modification time, and the log names the app by that identity's key: the
@@ -33,15 +33,7 @@ function typeText(harness: Harness) {
 }
 
 async function toolCallApps(harness: Harness): Promise<unknown[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call")
-    .map((event) => event.app);
+  return (await logEvents(harness, "tool_call")).map((event) => event.app);
 }
 
 async function identityRequests(harness: Harness): Promise<Record<string, unknown>[]> {

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promise
 import { join } from "node:path";
 import { test } from "node:test";
 import { GrantFileVoidError, GrantStore, type GrantMac, type MacEntry } from "../src/grants.ts";
-import { approvalAnswers, connectServer, launchScriptedHelper, repoRoot, textContent, type Harness } from "./harness.ts";
+import { approvalAnswers, connectServer, launchScriptedHelper, logEvents, repoRoot, textContent, type Harness } from "./harness.ts";
 
 // Ticket 94: always-allow grants and raised tiers live in grants.json beside grants.key, each entry
 // and the file itself signed with HMAC-SHA256 under the helper's key. An entry whose MAC does not
@@ -104,21 +104,9 @@ function code(result: { content?: unknown }): string {
   return textContent(result).split(/\r?\n/)[0] ?? "";
 }
 
-/** Today's events in the case's log, of `kinds`. */
+/** The events in the case's log, of `kinds`. */
 async function logged(harness: Harness, ...kinds: string[]): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  let raw = "";
-  try {
-    raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  } catch {
-    return [];
-  }
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => kinds.includes(event.event as string));
+  return logEvents(harness, ...kinds);
 }
 
 async function grantEvents(harness: Harness) {

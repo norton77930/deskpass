@@ -35,9 +35,9 @@ An id the AI chooses for one action it intends to take (1 to 64 characters of le
 _Avoid_: request id, idempotency key, retry token, call id
 
 **Replay**:
-The result Deskpass returns when a call arrives with an `action_id` it already holds a finished result for. It is the first call's result, with a line saying so put first and `replayed: true` in `structuredContent`, and nothing is sent to the app again. A replay is not an error and does not count in the stall hint.
+The result Deskpass returns when a call arrives with an `action_id` it already holds a finished result for. It is the first call's result, with a line saying so put first, and nothing is sent to the app again. A replay is recognised by the first line of its text; a result that had `structuredContent` also carries `replayed: true` there. A replay is not an error and does not count in the stall hint.
 _Avoid_: retry, cached result, second run
 
 **Outcome** (`outcome`):
-The label a failed state-changing call carries (with `sent`, whether any input was sent) in `structuredContent`, so the AI does not have to read the error text to know whether repeating the call is safe. `not_performed`: nothing was sent, so the call can be repeated. `partial`: only part of the input was sent. `unknown`: the input was sent and what it did is not known. After `partial` or `unknown` the AI looks at the window before acting again and does not redo the action under a new `action_id`. A success has no outcome.
+The label a failed state-changing call carries (with `sent`, whether any input was sent) in `structuredContent`, and also in a line at the end of the error text (some clients show the model only that text), so the AI can tell whether repeating the call is safe. `not_performed`: nothing was sent, so the call can be repeated. `partial`: only part of the input was sent. `unknown`: the input was sent and what it did is not known. After `partial` or `unknown` the AI looks at the window before acting again and does not redo the action under a new `action_id`. A success has no outcome.
 _Avoid_: status, result code, error type

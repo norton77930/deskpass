@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Reference-gaps G5 (ticket 09), seam A (the server with a scripted helper): computer_scroll is delivered in the
 // background by default, through the helper's ScrollPattern path, with the mechanisms a background click has
@@ -70,14 +70,7 @@ async function scroll(harness: Harness, extra: Record<string, unknown> = {}, too
 
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
   await harness.finish();
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call" && event.tool === "computer_scroll");
+  return (await logEvents(harness, "tool_call")).filter((event) => event.tool === "computer_scroll");
 }
 
 const code = (text: string) => text.split(/\r?\n/)[0] ?? "";
@@ -153,7 +146,7 @@ test("the result reports the scroll percentages before and after, and says a sma
     assert.notEqual(result.isError, true, text);
     assert.match(text, /^Scrolled down in the background by 3 small increments at window pixel \(20, 30\): the vertical scroll position went from 0% to 15\.8%\./);
     assert.match(text, /not the same distance as a wheel notch/);
-    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 0, scroll_percent_after: 15.8 });
+    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 0, scroll_percent_after: 15.8, text: textContent(result) });
     const horizontal = await scroll(harness, { direction: "left" });
     assert.match(horizontal.text, /^Scrolled left in the background by 3 small increments at window pixel \(20, 30\): the horizontal scroll position went from 0% to 15\.8%\./);
   } finally {
@@ -193,7 +186,7 @@ test("an element already at the end is a success with moved: false, not a refusa
     assert.notEqual(result.isError, true, text);
     assert.match(text, /already at the end/);
     assert.match(text, /scroll position is 100%/);
-    assert.deepEqual(result.structuredContent, { moved: false, scroll_percent_before: 100, scroll_percent_after: 100 });
+    assert.deepEqual(result.structuredContent, { moved: false, scroll_percent_before: 100, scroll_percent_after: 100, text: textContent(result) });
     const calls = await toolCalls(harness);
     assert.equal(calls[0]?.result, "ok");
   } finally {
@@ -217,9 +210,12 @@ test("a scroll whose position could not be read back still succeeds and says so"
 test("a scroll the time allowed cut short says how many of the increments were done", async () => {
   const harness = await connect({ result: { action: "scroll", steps: 12, percent_before: 0, percent_after: 30, moved: true } });
   try {
-    const { text } = await scroll(harness, { amount: 50 });
+    const { result, text } = await scroll(harness, { amount: 50 });
     assert.match(text, /by 12 small increments/);
     assert.match(text, /12 of the 50 requested/);
+    // Action-id follow-up 03: the partial scroll's text is in structuredContent too, beside its fields.
+    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 0, scroll_percent_after: 30, text: textContent(result) });
+    assert.match(String(result.structuredContent?.text), /12 of the 50 requested/);
   } finally {
     await harness.close();
   }
@@ -299,7 +295,7 @@ test("a foreground the helper gave back, a failed restore and the wait for the u
     assert.notEqual(result.isError, true, text);
     assert.match(text, /took the foreground during the action; it was given back to the window that had it/);
     assert.match(text, /waited 900 ms \(waited_for_idle_ms\) for the user to stop typing and release the mouse/);
-    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 10, scroll_percent_after: 30, foreground_restored: true, waited_for_idle_ms: 900 });
+    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 10, scroll_percent_after: 30, foreground_restored: true, waited_for_idle_ms: 900, text: textContent(result) });
     const calls = await toolCalls(restored);
     assert.equal(calls[0]?.foreground_restored, true);
     assert.equal(calls[0]?.waited_for_idle_ms, 900);
@@ -313,7 +309,7 @@ test("a foreground the helper gave back, a failed restore and the wait for the u
     const { result, text } = await scroll(failed);
     assert.notEqual(result.isError, true, text);
     assert.match(text, /The scroll completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
-    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 10, scroll_percent_after: 30, restore_failed: true });
+    assert.deepEqual(result.structuredContent, { moved: true, scroll_percent_before: 10, scroll_percent_after: 30, restore_failed: true, text: textContent(result) });
     assert.equal((await toolCalls(failed))[0]?.restore_failed, true);
   } finally {
     await failed.close();

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, repoRoot, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, repoRoot, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 65: computer_element_action (seam A, the server with a scripted helper).
 
@@ -307,16 +307,9 @@ const RETRY = 'Retry this action with delivery_mode: "foreground"';
 
 type ToolResult = { content?: unknown; isError?: boolean; structuredContent?: unknown };
 
-/** The day's `tool_call` events of computer_element_action in `harness`'s log. */
+/** The `tool_call` events of computer_element_action in `harness`'s log. */
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call" && event.tool === "computer_element_action");
+  return (await logEvents(harness, "tool_call")).filter((event) => event.tool === "computer_element_action");
 }
 
 /** The helper requests after the tree was read (reading it shows the overlay too). */
@@ -438,7 +431,7 @@ test("ticket 138: a foreground the helper gave back is foreground_restored in th
   assert.notEqual(result.isError, true);
   assert.match(text, /^Toggled element \[1\] of tree t1-aaaaa; it now reads on\./);
   assert.match(text, /took the foreground during the action; it was given back to the window that had it/);
-  assert.deepEqual(result.structuredContent, { foreground_restored: true });
+  assert.deepEqual(result.structuredContent, { foreground_restored: true, text: textContent(result) });
   assert.equal(calls[0]?.foreground_restored, true);
   assert.equal("restore_failed" in (calls[0] ?? {}), false);
 });
@@ -450,7 +443,7 @@ test("ticket 138: a restore that failed tells the model the user's window was ta
   assert.match(text, /^Toggled element \[1\] of tree t1-aaaaa; it now reads on\./);
   assert.match(text, /The toggle action completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
   assert.doesNotMatch(text, /the foreground moved to/);
-  assert.deepEqual(result.structuredContent, { restore_failed: true });
+  assert.deepEqual(result.structuredContent, { restore_failed: true, text: textContent(result) });
   assert.equal(calls[0]?.restore_failed, true);
   assert.equal("foreground_restored" in (calls[0] ?? {}), false);
 });
@@ -555,7 +548,7 @@ test("ticket 149: how long a background action waited for the user is in the res
   assert.match(text, /^Toggled element \[1\] of tree t1-aaaaa; it now reads on\. /);
   assert.match(text, /waited 1200 ms \(waited_for_idle_ms\) for the user to stop typing and release the mouse/);
   assert.doesNotMatch(text, /went ahead anyway/);
-  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 1200 });
+  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 1200, text: textContent(result) });
   assert.equal(calls[0]?.waited_for_idle_ms, 1200);
   assert.equal("idle_wait_capped" in (calls[0] ?? {}), false);
 });
@@ -563,7 +556,8 @@ test("ticket 149: how long a background action waited for the user is in the res
 test("ticket 149: a background action that did not wait carries waited_for_idle_ms 0 and its text is unchanged", async () => {
   const { result, text, calls } = await actOnce({ action: "toggle" }, { result: { state: "on", previous_state: "off", waited_for_idle_ms: 0 } });
   assert.equal(text, "Toggled element [1] of tree t1-aaaaa; it now reads on.");
-  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 0 });
+  // Action-id follow-up 03: structuredContent.text carries the read-back state the text quotes.
+  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 0, text: "Toggled element [1] of tree t1-aaaaa; it now reads on." });
   assert.equal(calls[0]?.waited_for_idle_ms, 0);
   assert.equal("idle_wait_capped" in (calls[0] ?? {}), false);
 });
@@ -572,7 +566,7 @@ test("ticket 149: a wait cut off at the cap says the action went ahead anyway an
   const { result, text, calls } = await actOnce({ action: "toggle" }, { result: { state: "on", previous_state: "off", foreground_restored: true, waited_for_idle_ms: 3004, idle_wait_capped: true } });
   assert.match(text, /waited 3004 ms \(waited_for_idle_ms\) for the user to stop typing and release the mouse; they had not stopped after 3 seconds, so it went ahead anyway\./);
   assert.match(text, /it was given back to the window that had it/);
-  assert.deepEqual(result.structuredContent, { foreground_restored: true, waited_for_idle_ms: 3004, idle_wait_capped: true });
+  assert.deepEqual(result.structuredContent, { foreground_restored: true, waited_for_idle_ms: 3004, idle_wait_capped: true, text: textContent(result) });
   assert.equal(calls[0]?.waited_for_idle_ms, 3004);
   assert.equal(calls[0]?.idle_wait_capped, true);
   assert.equal(calls[0]?.foreground_restored, true);

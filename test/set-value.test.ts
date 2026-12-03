@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 64: computer_set_value (seam A, the server with a scripted helper).
 
@@ -307,16 +306,9 @@ const RETRY = 'Retry this action with delivery_mode: "foreground"';
 
 type ToolResult = { content?: unknown; isError?: boolean; structuredContent?: unknown };
 
-/** The day's `tool_call` events of computer_set_value in `harness`'s log. */
+/** The `tool_call` events of computer_set_value in `harness`'s log. */
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call" && event.tool === "computer_set_value");
+  return (await logEvents(harness, "tool_call")).filter((event) => event.tool === "computer_set_value");
 }
 
 /** The helper requests after the tree was read (reading it shows the overlay too). */
@@ -441,7 +433,7 @@ test("ticket 139: a foreground the helper gave back is foreground_restored in th
   assert.notEqual(result.isError, true);
   assert.match(text, /^Set the value of element \[1\] of tree t1-aaaaa; it reads back as sent\./);
   assert.match(text, /took the foreground during the action; it was given back to the window that had it/);
-  assert.deepEqual(result.structuredContent, { foreground_restored: true });
+  assert.deepEqual(result.structuredContent, { foreground_restored: true, text: textContent(result) });
   assert.equal(calls[0]?.foreground_restored, true);
   assert.equal("restore_failed" in (calls[0] ?? {}), false);
 });
@@ -453,7 +445,7 @@ test("ticket 139: a restore that failed tells the model the value was set and th
   assert.match(text, /^Set the value of element \[1\] of tree t1-aaaaa; it reads back as sent\./);
   assert.match(text, /The value change completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
   assert.doesNotMatch(text, /the foreground moved to/);
-  assert.deepEqual(result.structuredContent, { restore_failed: true });
+  assert.deepEqual(result.structuredContent, { restore_failed: true, text: textContent(result) });
   assert.equal(calls[0]?.restore_failed, true);
   assert.equal("foreground_restored" in (calls[0] ?? {}), false);
 });
@@ -506,6 +498,16 @@ test("ticket 149: how long a background value waited for the user is in the resu
   const { result, text, calls } = await setOnce({}, { result: { read_back: SENT, read_back_matches: true, waited_for_idle_ms: 800 } });
   assert.match(text, /^Set the value of element \[1\] of tree t1-aaaaa; it reads back as sent\. /);
   assert.match(text, /waited 800 ms \(waited_for_idle_ms\)/);
-  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 800 });
+  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 800, text: textContent(result) });
   assert.equal(calls[0]?.waited_for_idle_ms, 800);
+});
+
+test("action-id follow-up 03: a background value that reads back differently carries that read-back in structuredContent.text", async () => {
+  const { result, calls } = await setOnce({}, { result: { read_back: "Hello there", read_back_matches: false, waited_for_idle_ms: 0 } });
+  assert.notEqual(result.isError, true, textContent(result));
+  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 0, text: textContent(result) });
+  assert.match(String(result.structuredContent?.text), /now reads "Hello there", not what was sent/);
+  assert.equal(calls.length, 1, "the call is logged");
+  assert.equal(calls[0]?.tool, "computer_set_value");
+  assert.equal("text" in calls[0]!, false, "the log never records the text");
 });

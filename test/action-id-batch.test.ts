@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
+import { connectServer, logEvents, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
 
 /** Live finding L1: a replay is told by its first text line; a success replay has no structuredContent to carry replayed: true. */
 const isReplay = (result: { content?: unknown }): boolean => textContent(result).startsWith("Replay: ");
@@ -64,15 +63,8 @@ async function untilHelperGets(harness: Harness, method: string) {
 }
 
 async function toolCalls(harness: Harness, count: number): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    const raw = await readFile(join(harness.dir, "logs", name), "utf8").catch(() => "");
-    const calls = raw
-      .split("\n")
-      .filter((line) => line.length > 0)
-      .map((line) => JSON.parse(line) as Record<string, unknown>)
-      .filter((event) => event.event === "tool_call");
+    const calls = await logEvents(harness, "tool_call");
     if (calls.length >= count) return calls;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
@@ -84,6 +76,8 @@ test("a resent batch with the same action_id is replayed whole: each step reache
   try {
     const first = await call(harness, batch([TAB, TYPE, KEY], "b1"));
     assert.equal(first.isError, undefined, textContent(first));
+    // Action-id follow-up 03: a batch success has no structuredContent, so it gains no text field either.
+    assert.equal("structuredContent" in first, false);
     const again = await call(harness, batch([TAB, TYPE, KEY], "b1"));
     assert.deepEqual(await inputs(harness), ["press_key", "type_text", "press_key"]);
     const [line, ...rest] = textContent(again).split("\n");

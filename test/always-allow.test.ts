@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ASK_USER_DIALOG_MS } from "../src/config.ts";
-import { approvalAnswers, approvalEvents, connectServer, repoRoot, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
+import { approvalAnswers, approvalEvents, connectServer, logEvents, repoRoot, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
 
 // Ticket 95: an app that can be always allowed (normal tier, a signer's or a package's identity) is
 // asked through the helper's dialog with a third button, Always allow, even when the client has form
@@ -61,19 +61,7 @@ async function asks(harness: Harness): Promise<Record<string, unknown>[]> {
 }
 
 async function logged(harness: Harness, ...kinds: string[]): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  let raw = "";
-  try {
-    raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  } catch {
-    return [];
-  }
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => kinds.includes(event.event as string))
+  return (await logEvents(harness, ...kinds))
     .map(({ time: _time, session: _session, ...rest }) => rest);
 }
 

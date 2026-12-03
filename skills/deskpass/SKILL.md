@@ -115,7 +115,7 @@ Every tool that changes something (`computer_click`, `computer_set_value`, `comp
 
 - **A new `action_id` for every new action.** Make one up: 1 to 64 characters of letters, digits, `_` and `-`, for example `save-report-1`. Anything else fails `invalid_params`.
 - **Reuse an id only to resend the same call**: the same tool with the same params, because the result never arrived (a timeout, a cancel, no answer). You get the first call's result back.
-  - A resend that is a replay starts with a note line saying so, then the first call's own text. When the first result had `structuredContent` (a failure's `sent` and `outcome`), the replay's has `replayed: true` too; a plain success has none, so the note line is how you tell. Nothing was done again, and `sent` and `outcome` are the first call's.
+  - A resend that is a replay starts with a note line saying so, then the first call's own text. When the first result had `structuredContent` (a failure's `sent` and `outcome`, or a success's facts), the replay's has `replayed: true` too, and in a success its `text` field starts with the note line; a success without `structuredContent` has none, so the note line is how you tell. Nothing was done again, and `sent` and `outcome` are the first call's.
   - If the first call is still running (for example the user has not answered the approval question), the resend waits for it and returns its result.
 - **A batch takes one id for the whole batch**; a replay returns the whole batch's result, with each step's `sent`. A step inside a batch never carries an `action_id` (`invalid_params`).
 - **Do not reuse an id for a different action**, even a similar one, and never to redo an action on purpose. Using one id for two different calls fails `action_id_reused` and sends nothing; take a new id for the new intent.
@@ -125,15 +125,17 @@ Every tool that changes something (`computer_click`, `computer_set_value`, `comp
 ## 9. When a call fails
 
 Every error comes with a code and a message that already says what happened and whether input was sent.
-For a call that changes something, the error text has a line `sent: <true|false>, outcome: <outcome> - <what to do>` at its end (before the stall hint, if there is one; after a stop or a report-to-the-user error it is only `sent: ..., outcome: ....`, since that error's own message says what to do), and `structuredContent` has the same two fields, so you know whether to repeat it (for a batch, they are on the failed step's line, `[2] press_key: input_failed (sent: true, outcome: unknown) ...`, and in `structuredContent.steps`):
+For a call that changes something, the error text has a line `sent: <true|false>, outcome: <outcome> - <what to do>` at its end (before the stall hint, if there is one; when the error's own message already says what to do it is only `sent: ..., outcome: ....`: after a stop, a report-to-the-user error or one that says to resend the same call unchanged (`action_in_progress`, `cancelled_before_dispatch`), after `app_changed` (choose the window again) and after `password_field` when `sent` is false (ask the user to type it)), and `structuredContent` has the same two fields, so you know whether to repeat it (for a batch, they are on the failed step's line, `[2] press_key: input_failed (sent: true, outcome: unknown) ...`, and in `structuredContent.steps`):
 
 | `outcome` | Meaning | What to do |
 | :--- | :--- | :--- |
-| `not_performed` (`sent: false`) | Nothing was sent. | Safe to retry once the cause is fixed (a different window, element or delivery; with the same `action_id` if the id was used). |
+| `not_performed` (`sent: false`) | Nothing was sent. | Safe to retry once the cause is fixed (a different window, element or delivery; with the same `action_id` if the id was used, except for a batch that was kept after an earlier acting step ran: its id only replays, so send the steps that were not run under a new id). |
 | `partial` (`sent: true`) | Only part of the input was sent. | Look at the window first (a screenshot or the UI tree). Send only what is missing. Do not redo the whole action under a new `action_id`. |
 | `unknown` (`sent: true`) | The input was sent, and whether it worked is not known. | Look at the window first (a screenshot or the UI tree). Do not redo the action under a new `action_id`. |
 
-`action_id_reused` and `action_in_progress` are `not_performed` for this call, but `action_in_progress` means the first call with that id may still be running (see `references/errors.md`).
+`action_id_reused`, `action_in_progress` and `app_changed` are `not_performed` for this call, but `action_in_progress` means the first call with that id may still be running (see `references/errors.md`).
+
+A success that carries `structuredContent` also has the whole text of the result in it, as `text` (Claude Code shows you only the `structuredContent` of such a success); the other fields, such as `restore_failed`, are unchanged. A success without `structuredContent` has only its text.
 Read `references/errors.md` for the code's meaning and next step the first time you meet a code in a task. Some general rules:
 
 - Never repeat the identical call after a refusal; change something first (the window, the element, the delivery, a fresh tree).

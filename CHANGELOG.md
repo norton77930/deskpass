@@ -7,6 +7,43 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-03
+
+### Changed
+
+- A success that has `structuredContent` now also has the whole text of the
+  result in it, as `structuredContent.text`: the result's text blocks joined
+  with a newline. Claude Code shows the model only the `structuredContent` of
+  such a success and drops its text, so the model did not see lines such as the
+  one saying the user's window lost the foreground. This covers every success
+  that carries `structuredContent`: a background click (also with
+  `restore_failed` or `foreground_restored`), `computer_set_value`,
+  `computer_element_action`, a background scroll, and the window and element
+  conditions of `computer_wait_for`. The text blocks and the other fields are
+  unchanged. An error, a success without `structuredContent` and the success of
+  a `computer_batch` are unchanged. The replay of such a success has a `text`
+  that starts with the replay line, and still has `replayed: true`. The tool
+  descriptions and the `deskpass` skill say so.
+- `app_changed` (the window has turned into another app) is reported as
+  `sent: false` and `outcome: not_performed`, also as the failed step of a
+  `computer_batch`; it could be reported as `unknown` before, though the check
+  is made before any input. A call with an `action_id` that fails this way is
+  not kept, so the same id runs again.
+- The line at the end of an error text gives no advice after the labels when the
+  error's own message already says what to do: it is only `sent: false,
+  outcome: not_performed.`, without "the call can be repeated". These are the
+  errors that never get the stall hint (the user's stop, the approval refusals,
+  `blocked_app`, `elevated_target`, `in_use`, and the two that say to resend the
+  same call, `action_in_progress` and `cancelled_before_dispatch`) and, new in
+  this version, `app_changed` (the message asks the AI to choose the window
+  again) and `password_field` when nothing was sent (the message asks the AI to
+  have the user type it). A `password_field` that stopped typing partway keeps
+  its advice to look at the window. `app_changed` and `password_field` still
+  count towards the stall hint. The tool descriptions, the `deskpass` skill and
+  `docs/development.md` describe this, and say that the line is at the end of the
+  error text, where a stall hint may follow it, and for a `computer_batch` on the
+  failed step's own line, not "the last line".
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

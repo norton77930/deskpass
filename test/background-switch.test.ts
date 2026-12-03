@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readAllowBackground, writeAllowBackground } from "../src/settings-file.ts";
-import { connectServer, textContent, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, textContent, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 146 (seam A, the server with a scripted helper): the settings file's "Allow background operation" switch.
 // On (the default, also for a settings file without it) the tools deliver as they were asked; off, every
@@ -90,14 +90,7 @@ async function call(harness: Harness, [tool, args, method]: Call, extra: Record<
 }
 
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call");
+  return logEvents(harness, "tool_call");
 }
 
 test("the settings file: no file, a file without the switch or with a bad one is on; false is off; a write keeps the file's other settings", async () => {

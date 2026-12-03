@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SessionLock, defaultLockDir } from "../src/lock.ts";
 import { defaultLogDir } from "../src/log.ts";
-import { connectServer, repoRoot, retryingSpawn, type Harness, type HarnessOptions } from "./harness.ts";
+import { connectServer, logEvents, repoRoot, retryingSpawn, type Harness, type HarnessOptions } from "./harness.ts";
 
 // Ticket 89: every tool call (and every batch step) writes one `tool_call` event to the day's
 // JSONL log; `action_summary` goes into it and nowhere else (seam one: the MCP client, the server
@@ -56,14 +56,9 @@ async function tempDir(): Promise<string> {
   return mkdtemp(join(root, "log-"));
 }
 
-/** Today's `tool_call` events (ticket 90's `approval` events share the file). */
+/** The `tool_call` events in the log folder (ticket 90's `approval` events share the file). */
 async function logLines(dir: string): Promise<Record<string, unknown>[]> {
-  const raw = await readFile(join(dir, `${day(Date.now())}.jsonl`), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call");
+  return logEvents(dir, "tool_call");
 }
 
 async function allLogText(dir: string): Promise<string> {

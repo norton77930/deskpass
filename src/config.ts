@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const SERVER_NAME = "deskpass";
-export const SERVER_VERSION = "0.3.0";
+export const SERVER_VERSION = "0.3.1";
 /**
  * Version 2 (ticket 59) adds `get_ui_tree`; version 3 (ticket 62) adds `click` on an `element`; version 4 (ticket 64) adds
  * `set_value`; version 5 (ticket 65) adds `element_action`; version 6 (tickets 77, 78) adds `paste_text` and

@@ -75,7 +75,7 @@ test("element_gone is met by the first poll that does not find the text; every p
     assert.notEqual(result.isError, true, textContent(result));
     assert.match(textContent(result), /element_gone met/);
     assert.ok(metAfter(result) >= 600, `met_after_ms ${metAfter(result)}: three reads, two gaps`);
-    assert.deepEqual(result.structuredContent, { condition: "element_gone", met_after_ms: metAfter(result) });
+    assert.deepEqual(result.structuredContent, { condition: "element_gone", met_after_ms: metAfter(result), text: textContent(result) });
     // Approved like a tree read, then only reads: no get_ui_tree (which would keep a tree), no input.
     assert.deepEqual(await treeReads(harness), ["find_in_ui_tree", "find_in_ui_tree", "find_in_ui_tree"]);
     await assertNoInput(harness);
@@ -165,7 +165,9 @@ test("element_appears: the first poll that finds the text is followed by one nor
     const result = await waitFor(harness, { condition: "element_appears", text: "SaVe" });
     assert.notEqual(result.isError, true, textContent(result));
     assert.match(textContent(result), /^element_appears met\.$/m);
-    assert.deepEqual(result.structuredContent, { condition: "element_appears", met_after_ms: metAfter(result), tree_id: "t2-aaaaa" });
+    // Action-id follow-up 03: structuredContent.text holds the element list the text gives.
+    assert.deepEqual(result.structuredContent, { condition: "element_appears", met_after_ms: metAfter(result), tree_id: "t2-aaaaa", text: textContent(result) });
+    assert.match(String(result.structuredContent?.text), /\[2\] button "Save"/);
     assert.match(textContent(result), /tree_id t2-aaaaa/);
     assert.match(textContent(result), /query "SaVe"/, "the tree of the query, as computer_get_ui_tree gives it");
     assert.match(textContent(result), /\[2\] button "Save"/);

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -225,25 +225,34 @@ export async function connectServer(options: HarnessOptions = {}): Promise<Harne
   };
 }
 
-/** The local calendar day of `time`, as the log's file names have it. */
-function logDay(time: number): string {
-  const date = new Date(time);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-/** Ticket 90: today's `approval` events in the harness's log (its default temp `logs` folder), in order. */
-export async function approvalEvents(harness: Harness): Promise<Record<string, unknown>[]> {
-  let raw: string;
+/**
+ * Every event in a case's log folder, oldest file first and in file order, of `kinds` (all kinds when none is given).
+ * `from` is the harness (its default temp `logs` folder) or a log folder. It reads every log file, whatever day it is
+ * dated, so a run that crosses midnight is read as a whole; no log folder yet means no events.
+ */
+export async function logEvents(from: Harness | string, ...kinds: string[]): Promise<Record<string, unknown>[]> {
+  const dir = typeof from === "string" ? from : join(from.dir, "logs");
+  let names: string[];
   try {
-    raw = await readFile(join(harness.dir, "logs", `${logDay(Date.now())}.jsonl`), "utf8");
+    names = (await readdir(dir)).filter((name) => name.endsWith(".jsonl")).sort();
   } catch {
     return [];
   }
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "approval");
+  const events: Record<string, unknown>[] = [];
+  for (const name of names) {
+    const raw = await readFile(join(dir, name), "utf8");
+    for (const line of raw.split("\n")) {
+      if (line.length === 0) continue;
+      const event = JSON.parse(line) as Record<string, unknown>;
+      if (kinds.length === 0 || kinds.includes(event.event as string)) events.push(event);
+    }
+  }
+  return events;
+}
+
+/** Ticket 90: the `approval` events in the harness's log, in order. */
+export async function approvalEvents(harness: Harness): Promise<Record<string, unknown>[]> {
+  return logEvents(harness, "approval");
 }
 
 /** Ticket 90: each `approval` event's channel and answer, in order. */

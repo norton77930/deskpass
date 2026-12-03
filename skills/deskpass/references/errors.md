@@ -3,9 +3,9 @@
 Read this after a `computer_*` call fails. Each entry gives what the code means and what to do next.
 The error message itself often names the window, element or reason; use those details.
 
-When a call that changes something fails, a line at the end of the error text (before the stall hint, if there is one) is `sent: <true|false>, outcome: <outcome> - <what to do>` (`sent: <true|false>, outcome: <outcome>.` with no advice after a stop or a report-to-the-user code, whose own message says what to do), and `structuredContent` has the same two fields (for a batch, they are on the failed step's line, `(sent: ..., outcome: ...)`, and in `structuredContent.steps`). Read them before the message:
+When a call that changes something fails, a line at the end of the error text (before the stall hint, if there is one) is `sent: <true|false>, outcome: <outcome> - <what to do>` (`sent: <true|false>, outcome: <outcome>.` with no advice after a stop or a report-to-the-user code, after `action_in_progress` and `cancelled_before_dispatch` (resend the same call), after `app_changed` (choose the window again) and after `password_field` when `sent` is false (ask the user to type it): their own message says what to do), and `structuredContent` has the same two fields (for a batch, they are on the failed step's line, `(sent: ..., outcome: ...)`, and in `structuredContent.steps`). Read them before the message:
 
-- `outcome: not_performed` (`sent: false`): nothing was sent, so a corrected call cannot act twice. It is safe to retry.
+- `outcome: not_performed` (`sent: false`): nothing was sent, so a corrected call cannot act twice. It is safe to retry (`app_changed` and `action_id_reused` are `not_performed` too). The exception is a batch that was kept after an earlier acting step had run: the same `action_id` only replays its result.
 - `outcome: partial` (`sent: true`): only part of the input was sent.
 - `outcome: unknown` (`sent: true`): the input was sent and what it did is not known.
 
@@ -65,7 +65,7 @@ Next: tell the user. They can do this step themselves, or run the app without ad
 
 ### `password_field`
 
-The element is a password field. Deskpass never reads or writes passwords.
+The element is a password field. Deskpass never reads or writes passwords. Usually nothing was sent (`outcome: not_performed`). If typing moved into a password field partway, part of the input was sent (`outcome: partial`): look at the window first.
 Next: ask the user to type it themselves. `computer_element_action` with `focus` on the field can put the cursor there for them.
 
 ### `in_use`
@@ -102,7 +102,8 @@ Next: `computer_wait_for` `window_appears` with its title, or wait about a secon
 
 ### `app_changed`
 
-While the user was being asked for approval, the window turned into another app (for example a tab or a page changed it).
+The window no longer belongs to the app that was approved. Deskpass checks this again before every action, so it can happen at any call: the window was closed and another app now has its handle, a frame now hosts another app, or the window turned into another app while the user was being asked for approval.
+It sent nothing: `outcome` is `not_performed`.
 Next: `computer_list_windows` and choose the window again.
 
 ### `target_obscured`
@@ -223,7 +224,7 @@ Next: wait, then resend with the same `action_id`: you get the first call's resu
 The client cancelled this call before any input was sent, so nothing was done (`outcome: not_performed`). Your client normally never shows this result, since a cancelled call gets no response; it is in Deskpass's log. The user's answer to an approval question is kept, so a retry does not ask again. In a batch whose earlier steps had already run, the step's line says so: only that step and the later ones were not run, and the earlier steps' results stand.
 Next: if you do see it, send the call again, with the same `action_id` if it had one. For a batch whose earlier steps had already run, do not resend the whole batch, and do not resend it with the same `action_id` (that only replays this cancelled result): send only the steps that were not run, in a new batch with a new `action_id`.
 
-Not an error code: a replay. A resend with a used `action_id` returns the first call's result with a note line first, and `replayed: true` in `structuredContent` when the first result had one (a failure always does; a plain success has none, so the note line is how you tell). Nothing was done again. `sent` and `outcome` are the first call's, so read them as you would have the first time.
+Not an error code: a replay. A resend with a used `action_id` returns the first call's result with a note line first, and `replayed: true` in `structuredContent` when the first result had one (a failure always does, and so does a success with `structuredContent`, whose `text` field then starts with the note line; a success without `structuredContent` has none, so the note line is how you tell). Nothing was done again. `sent` and `outcome` are the first call's, so read them as you would have the first time.
 
 Not an error code: the stall hint. From the third failure in a row of the same call with the same error, the error text ends with a sentence saying so. Do not repeat the call: take a screenshot or read the UI tree to check what the window shows now, then try another method. An error whose own text says to stop, to report to the user, or to resend the same call later (`stopped_by_user`, `interrupted`, the approval refusals, `blocked_app`, `elevated_target`, `in_use`, `action_in_progress`, `cancelled_before_dispatch`; most `blocked_app` messages say to stop or report, a few say to launch the app by its own name) never gets the hint: follow that text.
 

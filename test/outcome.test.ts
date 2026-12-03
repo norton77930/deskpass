@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
+import { connectServer, logEvents, textContent, type FakeHandler, type Harness, type HarnessOptions } from "./harness.ts";
 
 // Ticket 01 of action-id-idempotency: a failed state-changing call (and the failed step of a batch)
 // says in `structuredContent` whether input was sent (`sent`) and what to make of it (`outcome`:
@@ -44,14 +44,7 @@ async function call(options: HarnessOptions, name: string, args: Record<string, 
 
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
   await harness.finish();
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call");
+  return logEvents(harness, "tool_call");
 }
 
 const NOT_SENT = { sent: false, outcome: "not_performed" };
@@ -273,8 +266,9 @@ test("outcome: the tool_call log has the outcome of a failure, none for a succes
 });
 
 // Live finding L1 (Claude Code 2.1.334): for an isError result the model sees only the text, so the
-// labels of a failure are also in the text: the last line of a single tool's failure, and the step's
-// own line in a batch. The structuredContent stays as it was for other clients.
+// labels of a failure are also in the text: the outcome line at the end of a single tool's failure (a
+// stall hint may follow it), and the failed step's own line in a batch. The structuredContent stays as it
+// was for other clients.
 const OUTCOME_LINES: [string, typeof TYPE | typeof PRESS, NonNullable<FakeHandler["error"]>, RegExp][] = [
   ["not_performed", TYPE, { code: "dialog_open", message: "The target window has an open dialog, so no input was sent." }, /^sent: false, outcome: not_performed\b.*nothing was sent; the call can be repeated\.$/],
   [
@@ -318,5 +312,77 @@ test("outcome: a read tool's failure is not labelled in its text", async () => {
     assert.doesNotMatch(textContent(result), /outcome/);
   } finally {
     await harness.close();
+  }
+});
+
+// Action-id follow-ups ticket 04: `app_changed` (the window now belongs to another app) is raised by
+// the helper before any input, so it is not_performed. Its message asks the model to pick the window
+// again, so the outcome line has no "can be repeated" after it; neither has a password_field that sent
+// nothing (the user types it). A password_field that sent part of the input keeps its advice.
+const APP_CHANGED = { code: "app_changed", message: "The window now belongs to C:\\Apps\\other.exe, not the approved app, so nothing was sent." };
+
+test("outcome: app_changed is sent: false, not_performed, alone and as the failed step of a batch", async () => {
+  const single = await call(failing("type_text", APP_CHANGED), TYPE[0], TYPE[1]);
+  try {
+    assert.equal(textContent(single.result).split(/\r?\n/)[0], "app_changed");
+    assert.deepEqual(single.result.structuredContent, NOT_SENT);
+  } finally {
+    await single.harness.close();
+  }
+  const batch = await call(failing("type_text", APP_CHANGED), "computer_batch", { steps: [{ action: "wait", seconds: 0.1 }, { action: "type_text", ...TYPE[1] }] });
+  try {
+    assert.match(textContent(batch.result), /\[2\] type_text: app_changed \(sent: false, outcome: not_performed\) /);
+    assert.deepEqual(batch.result.structuredContent, { steps: [{ step: 2, action: "type_text", code: "app_changed", ...NOT_SENT }] });
+  } finally {
+    await batch.harness.close();
+  }
+});
+
+const PASSWORD_NOT_SENT = { code: "password_field", message: "A password field, so no input was sent.", data: { input_sent: false } };
+const PASSWORD_PARTIAL = { code: "password_field", message: "Focus moved into a password field after character 4 of 10.", data: { input_sent: true, input_partial: true } };
+
+for (const [label, error] of [
+  ["app_changed", APP_CHANGED],
+  ["a password_field that sent nothing", PASSWORD_NOT_SENT],
+] as const) {
+  test(`outcome: ${label} ends its text with the labels only, no advice to repeat`, async () => {
+    const { harness, result } = await call(failing("type_text", error), TYPE[0], TYPE[1]);
+    try {
+      assert.equal(textContent(result).split(/\r?\n/).at(-1), "sent: false, outcome: not_performed.");
+      assert.doesNotMatch(textContent(result), /can be repeated/);
+    } finally {
+      await harness.close();
+    }
+  });
+}
+
+test("outcome: a password_field that sent part of the input keeps the advice to look at the window", async () => {
+  const partial = await call(failing("type_text", PASSWORD_PARTIAL), TYPE[0], TYPE[1]);
+  try {
+    assert.deepEqual(partial.result.structuredContent, PARTIAL);
+    assert.equal(textContent(partial.result).split(/\r?\n/).at(-1), "sent: true, outcome: partial - only part of the input was sent; look at the window before acting again.");
+  } finally {
+    await partial.harness.close();
+  }
+  const unknown = await call(failing("type_text", { ...PASSWORD_PARTIAL, data: { input_sent: true } }), TYPE[0], TYPE[1]);
+  try {
+    assert.equal(textContent(unknown.result).split(/\r?\n/).at(-1), "sent: true, outcome: unknown - the input was sent and what it did is not known; look at the window before acting again.");
+  } finally {
+    await unknown.harness.close();
+  }
+});
+
+test("outcome: a code that never gets the stall hint still ends with the labels only; one that does still gets its advice", async () => {
+  const declined = await call({ elicitation: "form", onElicit: () => ({ action: "decline" }), script: { handlers: { get_window: windows(1) } } }, TYPE[0], TYPE[1]);
+  try {
+    assert.equal(textContent(declined.result).split(/\r?\n/).at(-1), "sent: false, outcome: not_performed.");
+  } finally {
+    await declined.harness.close();
+  }
+  const dialog = await call(failing("type_text", { code: "dialog_open", message: "A dialog is open, so no input was sent." }), TYPE[0], TYPE[1]);
+  try {
+    assert.equal(textContent(dialog.result).split(/\r?\n/).at(-1), "sent: false, outcome: not_performed - nothing was sent; the call can be repeated.");
+  } finally {
+    await dialog.harness.close();
   }
 });

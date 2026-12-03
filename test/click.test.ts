@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { imageToWindow } from "../src/scaler.ts";
-import { connectServer, textContent, unlabelledText, type Harness } from "./harness.ts";
+import { connectServer, logEvents, textContent, unlabelledText, type Harness } from "./harness.ts";
 
 test("image coordinates convert by the ratio of physical size to image size", () => {
   assert.deepEqual(imageToWindow(100, 50, 400, 200, 200, 100), { x: 200, y: 100 });
@@ -396,16 +395,9 @@ const RETRY = 'Retry this action with delivery_mode: "foreground"';
 type ToolResult = { content?: unknown; isError?: boolean; structuredContent?: unknown };
 type Logged = { method?: string; params?: Record<string, unknown> };
 
-/** The day's `tool_call` events of computer_click in `harness`'s log. */
+/** The `tool_call` events of computer_click in `harness`'s log. */
 async function toolCalls(harness: Harness): Promise<Record<string, unknown>[]> {
-  const day = new Date();
-  const name = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}.jsonl`;
-  const raw = await readFile(join(harness.dir, "logs", name), "utf8");
-  return raw
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((event) => event.event === "tool_call" && event.tool === "computer_click");
+  return (await logEvents(harness, "tool_call")).filter((event) => event.tool === "computer_click");
 }
 
 /** One click at a point of the 4000x2000 screenshot after taking it; `window` is what get_window answers for the click. */
@@ -524,12 +516,12 @@ test("ticket 141: a foreground the helper gave back, a failed restore and the wa
   assert.notEqual(restored.result.isError, true);
   assert.match(restored.text, /took the foreground during the action; it was given back to the window that had it/);
   assert.match(restored.text, /waited 1200 ms \(waited_for_idle_ms\) for the user to stop typing and release the mouse/);
-  assert.deepEqual(restored.result.structuredContent, { foreground_restored: true, waited_for_idle_ms: 1200 });
+  assert.deepEqual(restored.result.structuredContent, { foreground_restored: true, waited_for_idle_ms: 1200, text: textContent(restored.result) });
   assert.equal(restored.calls[0]?.foreground_restored, true);
   assert.equal(restored.calls[0]?.waited_for_idle_ms, 1200);
   const failed = await pointClick({}, { result: { action: "invoke", foreground_changed: { foreground: { window_id: "42", title: "Demo", app: demo.app, app_name: "Demo" }, target_closed: false }, restore_failed: true } });
   assert.notEqual(failed.result.isError, true);
   assert.match(failed.text, /The click completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
-  assert.deepEqual(failed.result.structuredContent, { restore_failed: true });
+  assert.deepEqual(failed.result.structuredContent, { restore_failed: true, text: textContent(failed.result) });
   assert.equal(failed.calls[0]?.restore_failed, true);
 });
