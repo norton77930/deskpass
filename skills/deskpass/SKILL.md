@@ -51,6 +51,7 @@ Reach for the foreground tools (`computer_type_text`, `computer_paste_text`, `co
 
 - drawing or dragging on a canvas;
 - a field the tree shows without a value (`set_value` answers `not_supported`);
+- a web page's select box (drop-down list) or date input: `set_value` does not change what they hold, so put the focus on the element first, then press keys (arrows or the first letters for a select box, the digits in the order the field shows its parts for a date);
 - a key that has no button or menu item, such as Enter to confirm an edit in place;
 - text that `computer_set_value` cannot put in (the second case above): `computer_type_text` types it key by key, up to 20 seconds per call, and `computer_paste_text` pastes it through the clipboard (up to 20,000 characters), which suits long text or text an input method could change. Deskpass saves the user's clipboard first and puts it back after the paste.
 
@@ -60,6 +61,10 @@ When you do use them, do it once and go back to background actions.
 
 - invoke the button that submits it (Go, Search, OK, Save), if the tree has one; or
 - put the focus on the field first with `computer_element_action` `focus`, then press the key.
+
+The file name box of a file dialog (Save As, Open) takes `computer_set_value` too: it enters the text so that the dialog uses it, also when the box was prefilled with a name, and it needs no foreground. It still does not move the focus: submit with the Save or Open button. Old-style file dialogs and an Office app's own Save As screen are not recognised and behave as before, where a prefilled box can ignore a value set from outside; there, focus the box, select all and type the name.
+
+To rename a file or folder in File Explorer (or in a file dialog's list), use `computer_set_value` on its list item, with the new name as the value. You need no `select` before it: Deskpass makes that item the only selected one first, so the rename goes to that item and not to what was selected. This changes the user's selection in that window; if the item cannot be selected, nothing is renamed (`sent: false`).
 
 Some navigation boxes throw away a value set from outside as soon as they get the focus; File Explorer's address bar is one. When a submitted value did not take effect, do not try `set_value` again. Focus the box and type the text, ending it with a newline, in one `computer_type_text` call.
 
@@ -75,7 +80,7 @@ When the next steps all use elements you already have numbers for, send them as 
 - several fields of a dialog plus its OK button;
 - a set of toggles on one settings page.
 
-Each step still passes its own checks, and the batch stops at the first failure, so nothing runs past an error. A batch takes one `action_id` for the whole batch (section 8); a step never carries one.
+Each step still passes its own checks, and the batch stops at the first failure, so nothing runs past an error. A `set_value` step also fails when its field still reads differently after a brief re-read: `read_back_mismatch` (`sent: true`, `outcome: unknown`), and the steps after it are not run. The value was sent, so look at the window first, send only what is missing in a new batch under a new `action_id`, and never redo the whole batch. Called alone, the same read-back is a success with a warning and `read_back_matches: false`. A batch takes one `action_id` for the whole batch (section 8); a step never carries one.
 Limits: at most 20 steps and 60 seconds for the whole batch (a step that would start after that is not run), and `computer_launch_app` cannot be a step (the new window's id is unknown to the later steps): launch alone, then batch. A batch cannot hold another batch.
 Element numbers in a batch refer to the tree read before the batch. Split the batch where a step opens something new (a dialog, a page, a menu): end the batch there, read the new window's tree, and continue with a new batch.
 
@@ -84,7 +89,7 @@ Element numbers in a batch refer to the tree read before the batch. Split the ba
 - To wait for content, use `computer_wait_for` `element_appears` with text you expect; to wait for a window whose title you know, `window_appears` with part of it. Both return as soon as the condition holds and hand you a ready tree or the window id. `computer_wait` with a guessed number of seconds is either too short (the next action misses) or too long.
 - Dialogs often have an empty or unexpected title (Paint's Resize dialog has none), so do not wait for a guessed title. After an action that opens a dialog, call `computer_list_windows`: the dialog is the window whose `owner_window_id` is the app's window. If it is not listed yet, wait a moment and list again. A `dialog_open` refusal also names the dialog's window id.
 - Confirm a step with the cheapest reading that shows it:
-  1. the read-back already in the result (`set_value`, `toggle`, `select`, `expand`);
+  1. the read-back already in the result (`set_value`, whose `read_back_matches` says true or false; `toggle`, `select`, `expand`);
   2. the batch result lines;
   3. `computer_wait_for` or a `query` tree read for text that should now appear or disappear;
   4. a screenshot, only when the change is purely visual (a drawn line, a layout) or the tree cannot show it.

@@ -1,6 +1,6 @@
 {
   "name": "deskpass",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Deskpass: a Windows computer use MCP server",
@@ -28,7 +28,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "esbuild": "0.25.12",
+    "esbuild": "0.28.2",
     "typescript": "^5.9.0"
   }
 }

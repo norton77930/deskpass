@@ -183,6 +183,14 @@ Next: use coordinates inside the image of the latest screenshot (image pixels, n
 Input could not be delivered, for example because the window lost the foreground mid-way, or typing hit its 20-second limit. The message says how much was sent, and `outcome` is usually `partial`.
 Next: check the current state (a tree read with `query`, or a screenshot) before sending anything again, then send only what is missing. For long text, prefer `computer_set_value`, or `computer_paste_text`.
 
+A background `computer_set_value` whose change made the app open its own dialog (File Explorer asking about a name that already exists, or about a changed extension) is also `input_failed` after about 3 seconds, with `sent: true` and `outcome: unknown`. Its message names the dialog (`window_id`, title and buttons), and `structuredContent.dialog` has the same (`window_id`, `title`, `buttons`). Whether the value was applied is not known until the dialog is answered: the app may be asking before it applies it (File Explorer does not rename until its dialog is answered). While the dialog is open the app may not answer UI Automation, so the dialog's UI tree and background clicks may not work. Deskpass does not answer it.
+Next: call `computer_activate_window` on the dialog's `window_id` first, since another window may lie over it, then take a screenshot of it and answer it with a foreground click on the button you mean (`delivery_mode: "foreground"`) or a key such as Enter or Esc; if the choice is not clearly what the user asked for, ask the user. Then check the result before going on.
+
+### `read_back_mismatch`
+
+A `set_value` step of a `computer_batch` sent its value, and the field still reads something else after a brief re-read: the app may have formatted the value, ignored it, or applied it late. The batch stopped at that step and the steps after it were not run. `sent` is `true` and `outcome` is `unknown`. Only a batch step gives this code: a `computer_set_value` called alone whose read-back differs is a success with a warning, and `read_back_matches` is `false` in its `structuredContent`.
+Next: look at the window first (a screenshot, or a tree read of the field); the app may only have formatted the value, and then nothing is missing. Send only what is missing, in a new batch with a new `action_id`. Do not redo the whole batch, and do not resend it under the same `action_id` (that only replays this result).
+
 ### `wait_timeout`
 
 The `computer_wait_for` condition did not hold within the time limit. No input was sent, and nothing else is implied.

@@ -1,6 +1,6 @@
 [package]
 name = "deskpass-helper"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 publish = false
 
@@ -18,7 +18,7 @@ name = "prompt-answerer"
 path = "src/bin/prompt-answerer.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

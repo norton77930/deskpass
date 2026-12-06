@@ -51,6 +51,9 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
 };
+use windows::core::{w, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetDlgCtrlID, GetParent, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK};
+use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowLongPtrW, IsHungAppWindow, GA_ROOT, GWL_STYLE, WM_COMMAND};
 
 use crate::capture;
 use crate::input::{background_unavailable, BackgroundReason, Delivery};
@@ -810,8 +813,11 @@ pub(crate) fn element_point(hwnd: HWND, element: &Value) -> Result<(i32, i32), F
 /// (`prepare_target`). The value is read back afterwards (`read_back`, cut to as many characters
 /// as a tree shows, with `read_back_length` when longer, and `read_back_matches`). A password field
 /// is refused (ticket 92, `act_on_element`); one whose IsPassword cannot be read is written but,
-/// as a password field might be, never read (`password: true`). The value written appears in no
-/// answer, error or log line: a password field's must not, and no field's needs to.
+/// as a password field might be, never read (`password: true`). No answer, error or log line repeats
+/// the value written: a password field's must not, and no field's needs to. Text the app shows can
+/// still carry it (set-value-trust ticket 10): the read-back of a field that is not a password
+/// field, and the title or button texts of a dialog the app opened in the write
+/// (`name_waiting_dialog`), which are passed on as the app wrote them.
 pub fn set_value(params: &Value) -> Result<Value, Failure> {
     let value = params
         .get("value")
@@ -820,7 +826,40 @@ pub fn set_value(params: &Value) -> Result<Value, Failure> {
         .to_string();
     // Ticket 139: delivered as `delivery_mode` says (foreground when absent), as `element_action` is.
     let delivery = Delivery::from_params(params)?;
-    act_on_element(params, delivery, false, move |_, element, step| write_value(element, value, step))
+    let answered = act_on_element_halting(params, delivery, false, move |automation, element, step| write_value(automation, element, value, step));
+    // Set-value-trust ticket 09: only a background value that timed out in its call looks for a
+    // dialog, and resolves the window to do it; a value set, refused or delivered in the foreground
+    // costs nothing more. A window that cannot be resolved leaves the failure as it was.
+    answered.map_err(|halted| {
+        name_waiting_dialog(halted, delivery, || crate::input::hwnd_from(params).ok().and_then(|hwnd| unsafe { crate::input::waiting_dialog(hwnd) }))
+    })
+}
+
+/// Set-value-trust ticket 09: a background `set_value` whose call was still running at its timeout
+/// (`Halted::Late`; ticket 10: told by how it ended, never by its text) may be held up by a dialog
+/// the app opened in the write (File Explorer's "rename anyway?" for a name that exists or a changed
+/// extension) and now waits on. `dialog` looks for it (`input::waiting_dialog`); when it names one,
+/// the failure stays `input_failed` with the value sent, says it is not known whether the value was
+/// applied until the dialog is answered (File Explorer does not rename until then; another app may
+/// have applied it before asking) and how to answer it, and carries the dialog as `data.dialog`
+/// (`{ window_id, title, buttons }`). Any other failure, the timeout without a dialog and every
+/// failure of a foreground delivery are returned as they are, and `dialog` is not called for them.
+fn name_waiting_dialog(halted: Halted, delivery: Delivery, dialog: impl FnOnce() -> Option<Value>) -> Failure {
+    let failure = match halted {
+        Halted::Late(failure) if delivery == Delivery::Background => failure,
+        other => return other.into_failure(),
+    };
+    let Some(dialog) = dialog() else { return failure };
+    let window_id = dialog["window_id"].as_str().unwrap_or_default().to_string();
+    let title = dialog["title"].as_str().unwrap_or_default().to_string();
+    Failure {
+        code: "input_failed".to_string(),
+        message: format!(
+            "The app opened a dialog (window_id {window_id}, title \"{title}\") during the value change and is waiting for an answer there; whether the value was applied is not known until it is answered. Bring the dialog to the front with computer_activate_window first, as another window may lie over it, then take a screenshot of it and answer it with a foreground click or key: while it is open the app may not answer UI Automation. Deskpass does not answer it."
+        ),
+        data: Some(json!({ "dialog": dialog })),
+    }
+    .with_input_sent(true)
 }
 
 /// Ticket 64 review: what the element actions (`set_value`, `element_action`) share. The window of
@@ -844,9 +883,45 @@ fn act_on_element<J>(params: &Value, delivery: Delivery, password_ok: bool, job:
 where
     J: FnOnce(&IUIAutomation, &IUIAutomationElement, &Step) -> Result<Value, Failure> + Send + 'static,
 {
-    let hwnd = crate::input::hwnd_from(params)?;
+    act_on_element_halting(params, delivery, password_ok, job).map_err(Halted::into_failure)
+}
+
+/// `act_on_element` that tells the late timeout from every other failure (`Halted`), for a caller
+/// that adds to it (set-value-trust ticket 09: `set_value` names the dialog it may be held up by).
+fn act_on_element_halting<J>(params: &Value, delivery: Delivery, password_ok: bool, job: J) -> Result<Value, Halted>
+where
+    J: FnOnce(&IUIAutomation, &IUIAutomationElement, &Step) -> Result<Value, Failure> + Send + 'static,
+{
+    let hwnd = crate::input::hwnd_from(params).map_err(Failure::from)?;
     let element = element_ref(params, "")?;
-    act_on_found(hwnd, delivery, password_ok, Duration::ZERO, move |automation, at| unsafe { resolve(automation, &element, at) }.map(|resolved| resolved.element), job)
+    act_on_found_halting(hwnd, delivery, password_ok, Duration::ZERO, move |automation, at| unsafe { resolve(automation, &element, at) }.map(|resolved| resolved.element), job)
+}
+
+/// How an element action ended without a result (set-value-trust ticket 10: the late timeout is
+/// known by this, never by comparing its text).
+#[derive(Debug)]
+pub(crate) enum Halted {
+    /// Any failure but the one below, as it is answered.
+    Failed(Failure),
+    /// The request timed out while the action's own call was still running (`keeps_watching`), so
+    /// the app may still take the action; with the failure it is answered with
+    /// (`late_action_timeout`).
+    Late(Failure),
+}
+
+impl Halted {
+    /// The failure answered for it.
+    fn into_failure(self) -> Failure {
+        match self {
+            Halted::Failed(failure) | Halted::Late(failure) => failure,
+        }
+    }
+}
+
+impl From<Failure> for Halted {
+    fn from(failure: Failure) -> Self {
+        Halted::Failed(failure)
+    }
 }
 
 /// `act_on_element` for any way of finding the element: `find` gets it on the worker, where
@@ -854,6 +929,15 @@ where
 /// top of `ACTION_BUDGET` (ticket 141: the search of a point click, `TREE_BUDGET`), so that a long
 /// search does not use up the action's.
 fn act_on_found<F, J>(hwnd: HWND, delivery: Delivery, password_ok: bool, finding: Duration, find: F, job: J) -> Result<Value, Failure>
+where
+    F: FnOnce(&IUIAutomation, &Placement) -> Result<IUIAutomationElement, Failure> + Send + 'static,
+    J: FnOnce(&IUIAutomation, &IUIAutomationElement, &Step) -> Result<Value, Failure> + Send + 'static,
+{
+    act_on_found_halting(hwnd, delivery, password_ok, finding, find, job).map_err(Halted::into_failure)
+}
+
+/// `act_on_found` that tells the late timeout from every other failure (`Halted`).
+fn act_on_found_halting<F, J>(hwnd: HWND, delivery: Delivery, password_ok: bool, finding: Duration, find: F, job: J) -> Result<Value, Halted>
 where
     F: FnOnce(&IUIAutomation, &Placement) -> Result<IUIAutomationElement, Failure> + Send + 'static,
     J: FnOnce(&IUIAutomation, &IUIAutomationElement, &Step) -> Result<Value, Failure> + Send + 'static,
@@ -909,11 +993,11 @@ where
         Ok(done) => done?,
         Err(_) if late => {
             step.abandon();
-            return Err(late_action_timeout());
+            return Err(Halted::Late(late_action_timeout(delivery)));
         }
         Err(error) => {
             step.abandon();
-            return Err(worker_failure(error, step.now()));
+            return Err(worker_failure(error, step.now()).into());
         }
     };
     let mut result = match delivery {
@@ -939,8 +1023,14 @@ fn keeps_watching(timed_out: bool, waiting: Waiting) -> bool {
     timed_out && waiting == Waiting::Act
 }
 
-/// The timeout of a background action whose call was still running (`keeps_watching`).
-fn late_action_timeout() -> Failure {
+/// The timeout of an action whose call was still running (`keeps_watching`). Only a background
+/// action's foreground watch goes on past it (`ForegroundWatch::finish_when`), so only its text says
+/// the foreground is still given back; a foreground action has no watch (set-value-trust ticket 10),
+/// and its text is `action_timeout`'s for the action.
+fn late_action_timeout(delivery: Delivery) -> Failure {
+    if delivery == Delivery::Foreground {
+        return action_timeout(Waiting::Act);
+    }
     let seconds = ACTION_BUDGET.as_secs();
     let watch = crate::restore::LATE_ACTION_WATCH.as_secs();
     (
@@ -1015,6 +1105,19 @@ impl Step {
         }
         Ok(())
     }
+
+    /// Set-value-trust ticket 08: before a step that prepares the action and changes the app
+    /// (`select_only`), refuses as `begin_action` does when the user stopped or the caller gave up,
+    /// without marking the action as begun: the timeout still says `Prepare`, and nothing was sent.
+    fn still_wanted(&self) -> Result<(), Failure> {
+        if esc::stopped() {
+            return Err(interrupted().with_input_sent(false));
+        }
+        if self.0.abandoned.load(Ordering::SeqCst) || Instant::now() >= self.0.deadline {
+            return Err(action_timeout(Waiting::Prepare));
+        }
+        Ok(())
+    }
 }
 
 /// The actions of `element_action` (ticket 65), named as a tree lists them, in its order.
@@ -1068,7 +1171,7 @@ pub fn element_action(params: &Value) -> Result<Value, Failure> {
         crate::input::hwnd_from(params)?;
         return Err(background_unavailable(BackgroundReason::FocusNeedsForeground));
     }
-    act_on_element(params, delivery, action == Action::Focus, move |_, element, step| perform(element, action, step))
+    act_on_element(params, delivery, action == Action::Focus, move |_, element, step| perform(element, action, delivery, step))
 }
 
 /// Ticket 140: a background left click without modifiers on element `{tree_id, index}`, done
@@ -1133,7 +1236,7 @@ enum Wanted {
 fn click_through_pattern(element: &IUIAutomationElement, step: &Step) -> Result<Value, Failure> {
     for action in click_actions(&unsafe { abilities_of(element) }) {
         let missing = Cell::new(false);
-        match perform_marking(element, action, step, &missing) {
+        match perform_marking(element, action, Delivery::Background, step, &missing) {
             Ok(mut done) => {
                 done["action"] = json!(action.name());
                 return Ok(done);
@@ -1594,8 +1697,8 @@ fn click_actions(abilities: &Abilities) -> Vec<Action> {
 
 /// `element_action` on the worker. A stop, and a caller that gave up, are checked just before the
 /// action (`Step::begin_action`); after it only a stop is, before each read back (`settle`).
-fn perform(element: &IUIAutomationElement, action: Action, step: &Step) -> Result<Value, Failure> {
-    perform_marking(element, action, step, &Cell::new(false))
+fn perform(element: &IUIAutomationElement, action: Action, delivery: Delivery, step: &Step) -> Result<Value, Failure> {
+    perform_marking(element, action, delivery, step, &Cell::new(false))
 }
 
 /// UI Automation's answer when a provider does not have the pattern it was asked to act through:
@@ -1609,8 +1712,10 @@ fn pattern_missing(error: &windows::core::Error) -> bool {
 }
 
 /// `perform`, setting `missing` when the failure was the provider not having the pattern (nothing
-/// was done), for `click_element` to go on to the next pattern.
-fn perform_marking(element: &IUIAutomationElement, action: Action, step: &Step, missing: &Cell<bool>) -> Result<Value, Failure> {
+/// was done), for `click_element` to go on to the next pattern. Set-value-trust ticket 07: in the
+/// background, Invoke of a dialog's push button (`dialog_push_button`) is a click message to the
+/// button instead (`click_button`).
+fn perform_marking(element: &IUIAutomationElement, action: Action, delivery: Delivery, step: &Step, missing: &Cell<bool>) -> Result<Value, Failure> {
     let not_supported = |message: String| -> Failure { ("not_supported".to_string(), message).into() };
     let gone_or = |error: windows::core::Error, otherwise: Failure| if element_gone(&error) { element_not_found() } else { otherwise };
     let name = action.name();
@@ -1634,8 +1739,15 @@ fn perform_marking(element: &IUIAutomationElement, action: Action, step: &Step, 
         match action {
             Action::Invoke => {
                 let pattern: IUIAutomationInvokePattern = element.GetCurrentPatternAs(UIA_InvokePatternId).map_err(|error| unsupported(Some(error)))?;
+                let button = match delivery {
+                    Delivery::Background => element.CurrentNativeWindowHandle().ok().filter(|window| dialog_push_button(*window)),
+                    Delivery::Foreground => None,
+                };
                 step.begin_action()?;
-                pattern.Invoke().map_err(failed)?;
+                match button {
+                    Some(button) => click_button(button, step.deadline())?,
+                    None => pattern.Invoke().map_err(failed)?,
+                }
             }
             Action::Toggle => {
                 let pattern: IUIAutomationTogglePattern = element.GetCurrentPatternAs(UIA_TogglePatternId).map_err(|error| unsupported(Some(error)))?;
@@ -1920,8 +2032,12 @@ fn action_failure(error: &windows::core::Error, name: &str) -> Failure {
 }
 
 /// `set_value` on the worker. Like `perform`, it checks a stop and a caller that gave up just
-/// before SetValue (`Step::begin_action`).
-fn write_value(element: &IUIAutomationElement, value: String, step: &Step) -> Result<Value, Failure> {
+/// before SetValue (`Step::begin_action`). Set-value-trust ticket 05: the file name box of a common
+/// file dialog (`file_name_edit`) gets the value through edit messages instead (`replace_text`).
+/// Ticket 02: either way, the read-back waits briefly for the value sent (`read_back_value`).
+/// Ticket 08: an item of File Explorer's item view, or its name column, gets its item made the only
+/// selected one first (`shell_item_to_select`, `select_only`); when that fails nothing is written.
+fn write_value(automation: &IUIAutomation, element: &IUIAutomationElement, value: String, step: &Step) -> Result<Value, Failure> {
     let not_supported = |message: &str| -> Failure { ("not_supported".to_string(), message.to_string()).into() };
     let gone_or = |error: windows::core::Error, otherwise: Failure| if element_gone(&error) { element_not_found() } else { otherwise };
     unsafe {
@@ -1943,14 +2059,20 @@ fn write_value(element: &IUIAutomationElement, value: String, step: &Step) -> Re
             return Err(not_supported(DISABLED));
         }
         let password = element.CurrentIsPassword().map(|flag| flag.as_bool()).unwrap_or(true);
-        step.begin_action()?;
-        pattern.SetValue(&windows::core::BSTR::from(value.as_str())).map_err(|error| set_value_failure(&error, password))?;
+        let file_name_box = element.CurrentNativeWindowHandle().ok().and_then(|window| file_name_edit(window));
+        let item = shell_item_to_select(automation, element);
+        select_then_write(item.map(|item| move || select_only(&item, step)), step, || match file_name_box {
+            Some(edit) => replace_text(edit, &value, step.deadline()),
+            None => pattern.SetValue(&windows::core::BSTR::from(value.as_str())).map_err(|error| set_value_failure(&error, password)),
+        })?;
         if password {
             return Ok(json!({ "password": true }));
         }
-        let Ok(now) = pattern.CurrentValue() else { return Ok(json!({})) };
-        let now = now.to_string();
-        let matches = now == value;
+        // Set-value-trust ticket 02: an app may take the value a little later, so the read-back
+        // waits for it (`read_back_value`); the answer describes the last read.
+        let read = || pattern.CurrentValue().ok().map(|now| now.to_string());
+        let Some(now) = read_back_value(read, &value, SET_VALUE_READ_BACK_WAIT, step.deadline())? else { return Ok(json!({})) };
+        let matches = read_back_matches(&now, &value);
         let (shown, length) = cut_text(now, VALUE_CHARS);
         let mut read = json!({ "read_back": shown, "read_back_matches": matches });
         if let Some(length) = length {
@@ -1960,7 +2082,280 @@ fn write_value(element: &IUIAutomationElement, value: String, step: &Step) -> Re
     }
 }
 
+/// The order of `write_value` once the element passed its checks: `select` (`select_only`, for an
+/// element `shell_item_to_select` names) first, then the action begins (`Step::begin_action`) and
+/// `write` writes. A failed select returns its own failure: nothing is written and the action is
+/// not marked as begun.
+fn select_then_write(select: Option<impl FnOnce() -> Result<(), Failure>>, step: &Step, write: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
+    if let Some(select) = select {
+        select()?;
+    }
+    step.begin_action()?;
+    write()
+}
+
 const DISABLED: &str = "This element is disabled, so its value cannot be set.";
+
+/// Set-value-trust ticket 05: the file name box of a common file dialog (Save As, Open), as the
+/// edit window that holds the text, when `window` (an element's native window) is that edit or the
+/// combo box around it; None for every other window. Told by classes and the control id only,
+/// never by a title, which changes with the language. A dialog prefilled with an item to save
+/// ignores a value only set through UI Automation and saves the prefilled name, so `write_value`
+/// gives this box the value as an edit (`replace_text`).
+unsafe fn file_name_edit(window: HWND) -> Option<HWND> {
+    if window.is_invalid() {
+        return None;
+    }
+    let edit = if class_of(window).eq_ignore_ascii_case("ComboBox") { FindWindowExW(Some(window), None, w!("Edit"), PCWSTR::null()).ok()? } else { window };
+    let parent = GetParent(edit).ok()?;
+    let grandparent = GetParent(parent).ok()?;
+    is_file_name_edit(&class_of(edit), GetDlgCtrlID(edit), &class_of(parent), &class_of(grandparent)).then_some(edit)
+}
+
+/// Whether a window is the file name box's edit (`file_name_edit`): an `Edit` with the dialog's
+/// file name id (1001) in a `ComboBox` in a `FloatNotifySink`. The dialog's address bar has an edit
+/// in a combo box too, but in a `ComboBoxEx32`.
+fn is_file_name_edit(class: &str, id: i32, parent: &str, grandparent: &str) -> bool {
+    const FILE_NAME_ID: i32 = 1001;
+    class.eq_ignore_ascii_case("Edit") && id == FILE_NAME_ID && parent.eq_ignore_ascii_case("ComboBox") && grandparent.eq_ignore_ascii_case("FloatNotifySink")
+}
+
+/// How many elements `shell_item_to_select` reads, the element first and then its ancestors: a
+/// property edit, its item, two elements between the item and its view (`SHELL_ITEM_DEPTH`), the view.
+const SHELL_CHAIN: usize = 5;
+
+/// How many DirectUI elements may stand between a shell item and its view (`shell_item_in`): the
+/// groups of a grouped view, whose structure was not measured.
+const SHELL_ITEM_DEPTH: usize = 2;
+
+/// Set-value-trust ticket 08: the item of File Explorer's item view (or of a common file dialog's,
+/// which is the same view) to make the only selected one before `element` is written, when
+/// `element` is such an item or one of its property edits (`shell_item_in`); None for every other
+/// element. File Explorer applies a value written to one of its items to the selection, with the
+/// item added to it: with other items selected it renames those, not the item. Told by class names
+/// and frameworks of the element and its ancestors (Control View, as the tree reads them) only,
+/// never by a title. Other elements are not walked: one read of their class name is all it costs.
+unsafe fn shell_item_to_select(automation: &IUIAutomation, element: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    let describe = |element: &IUIAutomationElement| {
+        let class = element.CurrentClassName().map(|class| class.to_string()).unwrap_or_default();
+        let framework = element.CurrentFrameworkId().map(|framework| framework.to_string()).unwrap_or_default();
+        (class, framework)
+    };
+    let class = element.CurrentClassName().map(|class| class.to_string()).unwrap_or_default();
+    if !class.eq_ignore_ascii_case(SHELL_ITEM_CLASS) && !class.eq_ignore_ascii_case(SHELL_PROPERTY_CLASS) {
+        return None;
+    }
+    let walker = automation.ControlViewWalker().ok()?;
+    let mut elements = vec![element.clone()];
+    let mut chain = vec![describe(element)];
+    while elements.len() < SHELL_CHAIN {
+        let Ok(parent) = walker.GetParentElement(elements.last()?) else { break };
+        chain.push(describe(&parent));
+        elements.push(parent);
+    }
+    let chain: Vec<(&str, &str)> = chain.iter().map(|(class, framework)| (class.as_str(), framework.as_str())).collect();
+    shell_item_in(&chain).map(|at| elements[at].clone())
+}
+
+const SHELL_ITEM_CLASS: &str = "UIItem";
+const SHELL_PROPERTY_CLASS: &str = "UIProperty";
+const SHELL_VIEW_CLASS: &str = "UIItemsView";
+const DIRECT_UI: &str = "DirectUI";
+
+/// Where in `chain` (an element's class name and framework, then its ancestors') the shell item to
+/// select first is (`shell_item_to_select`): 0 for a `UIItem` whose view (`UIItemsView`) is its
+/// parent or is reached through at most `SHELL_ITEM_DEPTH` other elements, all DirectUI; 1 for a
+/// `UIProperty` (an item's name or other column) whose parent is such an item; None otherwise.
+fn shell_item_in(chain: &[(&str, &str)]) -> Option<usize> {
+    let is = |(class, framework): (&str, &str), wanted: &str| class.eq_ignore_ascii_case(wanted) && framework.eq_ignore_ascii_case(DIRECT_UI);
+    let is_item = |at: usize| {
+        chain.get(at).is_some_and(|element| is(*element, SHELL_ITEM_CLASS))
+            && chain
+                .iter()
+                .skip(at + 1)
+                .take(SHELL_ITEM_DEPTH + 1)
+                .position(|element| is(*element, SHELL_VIEW_CLASS))
+                .is_some_and(|view| chain[at + 1..at + 1 + view].iter().all(|(_, framework)| framework.eq_ignore_ascii_case(DIRECT_UI)))
+    };
+    if is_item(0) {
+        return Some(0);
+    }
+    (chain.first().is_some_and(|element| is(*element, SHELL_PROPERTY_CLASS)) && is_item(1)).then_some(1)
+}
+
+/// Set-value-trust ticket 08: makes `item` (`shell_item_to_select`) the only selected item
+/// (SelectionItem.Select, which clears the rest of the selection), before its value is written.
+/// Nothing is written yet, so every failure says no input was sent (`with_input_sent(false)`): an
+/// item without the pattern is `not_supported`; a stop, or a caller that gave up, before the select
+/// is refused as `Step::still_wanted` refuses it; a select the app refused, or one that did not show
+/// the item selected before the read-back wait ended, is `input_failed`; a stop during that wait is
+/// `interrupted`. A select that hangs is the caller's `Waiting::Prepare` timeout, and the write after
+/// it is refused when the app answers (`Step::begin_action`).
+unsafe fn select_only(item: &IUIAutomationElement, step: &Step) -> Result<(), Failure> {
+    let pattern: IUIAutomationSelectionItemPattern = item.GetCurrentPatternAs(UIA_SelectionItemPatternId).map_err(|error| no_selection_item(&error))?;
+    select_with(|| pattern.Select(), || pattern.CurrentIsSelected().ok().map(|selected| selected.as_bool()), step)
+}
+
+/// `select_only`'s failure for an item whose SelectionItem pattern could not be had: gone, or one
+/// that cannot be selected (`not_supported`); either way nothing was sent.
+fn no_selection_item(error: &windows::core::Error) -> Failure {
+    let failure: Failure = if element_gone(error) {
+        element_not_found()
+    } else {
+        ("not_supported".to_string(), "This item cannot be selected, so its value was not set (File Explorer renames the selected items, so it is renamed only as the only selected one).".to_string()).into()
+    };
+    failure.with_input_sent(false)
+}
+
+/// The steps of `select_only` once the item has its SelectionItem pattern: `select` (its Select),
+/// then `selected` (its IsSelected) read until it holds or the read-back wait ends.
+fn select_with(select: impl FnOnce() -> windows::core::Result<()>, selected: impl Fn() -> Option<bool>, step: &Step) -> Result<(), Failure> {
+    let not_selected = |why: String| -> Failure {
+        ("input_failed".to_string(), format!("{why}, so its value was not set (it is renamed only as the only selected item). Take a screenshot before retrying.")).into()
+    };
+    let refused = |error: windows::core::Error| -> Failure {
+        const UIA_E_ELEMENTNOTENABLED: u32 = 0x8004_0200;
+        if element_gone(&error) {
+            element_not_found()
+        } else if error.code().0 as u32 == UIA_E_ELEMENTNOTENABLED {
+            ("not_supported".to_string(), DISABLED.to_string()).into()
+        } else {
+            not_selected(format!("UI Automation could not select the item ({})", error.message()))
+        }
+    };
+    step.still_wanted()?;
+    select().map_err(|error| refused(error).with_input_sent(false))?;
+    let selected = settle(selected, |selected| *selected, READ_BACK_WAIT, READ_BACK_INTERVAL, READ_BACK_MARGIN, step.deadline()).map_err(|Stopped| interrupted().with_input_sent(false))?;
+    if selected != Some(true) {
+        return Err(not_selected("The item did not show as selected".to_string()).with_input_sent(false));
+    }
+    Ok(())
+}
+
+/// Replaces the whole text of `edit` (another app's edit control) with `value` as an edit does
+/// (EM_SETSEL over everything, then EM_REPLACESEL), with window messages only: no key, no focus or
+/// foreground change. Each message waits at most until `deadline`, and not at all for an app the
+/// system already counts as hung, so a hung app never holds the worker: the caller's timeout then
+/// says the app may still take the value later (`late_action_timeout`). A window that is gone is
+/// `element_not_found`; an app that did not answer is `input_failed`. No stop is checked between
+/// the two messages: the selection alone changes nothing, and the action began with the first.
+unsafe fn replace_text(edit: HWND, value: &str, deadline: Instant) -> Result<(), Failure> {
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
+    let text = windows::core::HSTRING::from(value);
+    let send = |message: u32, wparam: usize, lparam: isize| -> Result<(), Failure> {
+        let wait = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
+        let mut answer = 0usize;
+        if SendMessageTimeoutW(edit, message, WPARAM(wparam), LPARAM(lparam), SMTO_ABORTIFHUNG | SMTO_BLOCK, wait, Some(&mut answer)).0 != 0 {
+            return Ok(());
+        }
+        if !IsWindow(Some(edit)).as_bool() {
+            return Err(element_not_found());
+        }
+        Err(("input_failed".to_string(), "The app did not take the value in time; it may still take it later. Take a screenshot before retrying.".to_string()).into())
+    };
+    send(EM_SETSEL, 0, -1)?;
+    send(EM_REPLACESEL, 0, text.as_ptr() as isize)
+}
+
+/// Set-value-trust ticket 07: whether `window` (an element's native window) is a push button of a
+/// dialog box (`is_dialog_push_button`). UI Automation's Invoke of such a button through its Win32
+/// proxy brings the dialog to the front before it clicks; in the background the foreground watch
+/// gives the foreground back at once (ADR 0002), the dialog is deactivated and drops the click. So
+/// a background invoke clicks it with a message instead (`click_button`). Told by the window class
+/// and style only, never by a title.
+unsafe fn dialog_push_button(window: HWND) -> bool {
+    if window.is_invalid() {
+        return false;
+    }
+    let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+    is_dialog_push_button(&class_of(window), style, &class_of(GetAncestor(window, GA_ROOT)))
+}
+
+/// Whether a window is a dialog's push button (`dialog_push_button`): class `Button` with the
+/// push-button or default-push-button style (not a check box, radio button, group box or any
+/// other kind of `Button`), in a top-level window of the dialog class `#32770`, as a common file
+/// dialog's Save button and a message box's buttons are. Push buttons of other windows
+/// keep UI Automation's Invoke.
+fn is_dialog_push_button(class: &str, style: u32, root: &str) -> bool {
+    const BS_TYPEMASK: u32 = 0x0F;
+    const BS_PUSHBUTTON: u32 = 0x00;
+    const BS_DEFPUSHBUTTON: u32 = 0x01;
+    class.eq_ignore_ascii_case("Button") && matches!(style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON) && root == "#32770"
+}
+
+/// How long `click_button` waits, after it queued the click, for the app to answer a probe message.
+/// An answer means the app is reading its messages, so the click is queued or already handled. A
+/// click that opens a modal dialog (an overwrite prompt) keeps the app inside that dialog's own loop,
+/// which also answers the probe; so a probe that timed out only means a thread that is not reading
+/// its messages right now (busy, or stuck), and the wait is short because its end is not a failure.
+const CLICK_ANSWER_WAIT: Duration = Duration::from_secs(1);
+
+/// The `wParam` of the `WM_COMMAND` a button with control id `id` sends its dialog when it is
+/// clicked: the id in the low word and `BN_CLICKED` (0) in the high word. None for an id that
+/// cannot go in the low word, and for 0, which cannot be told from "no id" (`GetDlgCtrlID` returns 0
+/// when it fails): `click_button` keeps `BM_CLICK` for those.
+fn command_wparam(id: i32) -> Option<usize> {
+    const BN_CLICKED: usize = 0;
+    (1..=0xFFFF).contains(&id).then_some((BN_CLICKED << 16) | id as usize)
+}
+
+/// Clicks `button` (`dialog_push_button`) by queueing, with `PostMessageW`, the command the button
+/// itself sends its dialog when it is clicked: `WM_COMMAND` to `GetParent(button)`, `wParam` the
+/// button's control id (low word) and `BN_CLICKED` (high word), `lParam` the button's handle
+/// (`command_wparam`). Window messages only, no foreground or pointer change. `BM_CLICK` is not used
+/// because it simulates a mouse press: the button takes the keyboard focus, that activates the
+/// dialog and the system raises a foreground event for it, which the foreground watch reports as a
+/// restore. The exception is a button whose id `command_wparam` cannot use (0): it gets `BM_CLICK`,
+/// posted to the button, as the one way left to click it.
+///
+/// A posted message stays in the app's queue until the app gets to it, however busy it is; a
+/// message sent with a time-out is withdrawn when the app did not take it in time, which would lose
+/// the click. A button without a parent window is `element_not_found` when it is gone, `input_failed`
+/// otherwise; a post that fails is the same by whether the window is gone. Either `input_failed`
+/// says nothing was queued (`with_input_sent(false)`).
+///
+/// After the post it sends the window it posted to `WM_NULL` and waits at most `CLICK_ANSWER_WAIT`
+/// (and never past `deadline`, at least 1 ms, since a wait of 0 would mean no limit):
+/// - answered: ok, the app is reading its messages, so the click is queued or already handled;
+/// - the wait ended and the system does not count the app as hung: ok, a thread that is not reading
+///   its messages (busy with something else) takes the click when it gets back to them; a modal
+///   loop would have answered, so this is not a modal dialog the click opened;
+/// - the window is gone: ok, taken as closed by the click (an inference: a Save button or a message
+///   box's button closes its dialog, but the window could also have been closed by something else);
+/// - the system counts the app as hung: `input_failed`, which says the click is queued and may still
+///   happen.
+unsafe fn click_button(button: HWND, deadline: Instant) -> Result<(), Failure> {
+    const BM_CLICK: u32 = 0x00F5;
+    const WM_NULL: u32 = 0x0000;
+    const ERROR_TIMEOUT: u32 = 1460;
+    let not_sent = |window: HWND, message: &str| -> Failure {
+        if !IsWindow(Some(window)).as_bool() || !IsWindow(Some(button)).as_bool() {
+            return element_not_found();
+        }
+        Failure::from(("input_failed".to_string(), message.to_string())).with_input_sent(false)
+    };
+    let (target, message, wparam, lparam) = match command_wparam(GetDlgCtrlID(button)) {
+        Some(wparam) => match GetParent(button) {
+            Ok(parent) if !parent.is_invalid() => (parent, WM_COMMAND, wparam, button.0 as isize),
+            _ => return Err(not_sent(button, "The click could not be sent to the app: the button has no dialog to send it to. Take a screenshot before retrying.")),
+        },
+        None => (button, BM_CLICK, 0, 0),
+    };
+    if PostMessageW(Some(target), message, WPARAM(wparam), LPARAM(lparam)).is_err() {
+        return Err(not_sent(target, "The click could not be sent to the app. Take a screenshot before retrying."));
+    }
+    let wait = deadline.saturating_duration_since(Instant::now()).min(CLICK_ANSWER_WAIT).as_millis().max(1) as u32;
+    let mut answer = 0usize;
+    if SendMessageTimeoutW(target, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, wait, Some(&mut answer)).0 != 0 {
+        return Ok(());
+    }
+    let timed_out = windows::Win32::Foundation::GetLastError().0 == ERROR_TIMEOUT;
+    if (timed_out && !IsHungAppWindow(target).as_bool()) || !IsWindow(Some(target)).as_bool() {
+        return Ok(());
+    }
+    Err(("input_failed".to_string(), "The app is not responding; the click is queued and it may still click the button later. Take a screenshot before retrying.".to_string()).into())
+}
 
 /// Ticket 77 (`paste_text`): the element that has the keyboard focus in the app of `input` (the
 /// target's `keyboard_window`), by its RuntimeId, and its value, when that element has a Value
@@ -2028,6 +2423,26 @@ unsafe fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
 #[link(name = "oleaut32")]
 extern "system" {
     fn SafeArrayDestroy(array: *const windows::Win32::System::Com::SAFEARRAY) -> windows::core::HRESULT;
+}
+
+/// How long `set_value`'s read-back waits for the value sent (set-value-trust ticket 02). Some apps
+/// take a value after the call that sent it returns (File Explorer renames an item later), so the
+/// first read can be too early. Its own constant, so it can change without the other read-backs.
+const SET_VALUE_READ_BACK_WAIT: Duration = READ_BACK_WAIT;
+
+/// Set-value-trust ticket 02: what a field holds after `set_value`, read with `read` (None: it
+/// cannot be read) until it matches `sent` (`read_back_matches`) or the wait (`settle`) is over; a
+/// field that cannot be read is not waited for. The value was sent, so a stop is
+/// `stopped_after_action`.
+fn read_back_value(read: impl Fn() -> Option<String>, sent: &str, wait: Duration, deadline: Instant) -> Result<Option<String>, Failure> {
+    let done = |now: &Option<String>| now.as_deref().is_none_or(|now| read_back_matches(now, sent));
+    settle(|| Some(read()), done, wait, READ_BACK_INTERVAL, READ_BACK_MARGIN, deadline).map(Option::flatten).map_err(|Stopped| stopped_after_action())
+}
+
+/// Whether the value read back is the value sent (`set_value`). Line breaks count alike whether CR
+/// LF, CR or LF: an app that stores the LF it was sent as CR LF or CR still holds what was sent.
+fn read_back_matches(read: &str, sent: &str) -> bool {
+    line_feeds(read) == line_feeds(sent)
 }
 
 /// `text` with CR LF and lone CR as LF.
@@ -4186,6 +4601,70 @@ mod tests {
         assert_eq!(reads.get(), 1);
     }
 
+    /// Set-value-trust ticket 02: `set_value`'s read-back rereads until the value matches what was
+    /// sent (line breaks alike), returns at once when the first read matches or the field cannot
+    /// be read, and otherwise answers the last read when its wait is over.
+    #[test]
+    fn a_set_value_read_back_waits_briefly_for_the_value_sent() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let far = Instant::now() + Duration::from_secs(60);
+        let wait = super::SET_VALUE_READ_BACK_WAIT;
+        let reads = Cell::new(0);
+        let late = || {
+            reads.set(reads.get() + 1);
+            Some(if reads.get() < 3 { "old" } else { "new" }.to_string())
+        };
+        assert_eq!(super::read_back_value(late, "new", wait, far).ok(), Some(Some("new".to_string())));
+        assert_eq!(reads.get(), 3);
+
+        // A first read that matches, line breaks stored as CR LF, returns at once.
+        reads.set(0);
+        let stored = || {
+            reads.set(reads.get() + 1);
+            Some("a\r\nb".to_string())
+        };
+        let started = Instant::now();
+        assert_eq!(super::read_back_value(stored, "a\nb", wait, far).ok(), Some(Some("a\r\nb".to_string())));
+        assert_eq!(reads.get(), 1);
+        assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
+
+        // A value that never comes: the last read, once the wait is over.
+        let started = Instant::now();
+        assert_eq!(super::read_back_value(|| Some("old".to_string()), "new", wait, far).ok(), Some(Some("old".to_string())));
+        assert!(started.elapsed() >= wait && started.elapsed() < wait + Duration::from_millis(700), "{:?}", started.elapsed());
+
+        // A field that cannot be read is not waited for.
+        reads.set(0);
+        let unreadable = || {
+            reads.set(reads.get() + 1);
+            None
+        };
+        let started = Instant::now();
+        assert_eq!(super::read_back_value(unreadable, "new", wait, far).ok(), Some(None));
+        assert_eq!(reads.get(), 1);
+        assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
+    }
+
+    /// Set-value-trust ticket 02: `set_value`'s read-back keeps `READ_BACK_MARGIN` before its job's
+    /// deadline, and reads once even when that time is already past.
+    #[test]
+    fn a_set_value_read_back_stops_waiting_before_its_jobs_deadline() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let near = started + super::READ_BACK_MARGIN + Duration::from_millis(100);
+        assert_eq!(super::read_back_value(|| Some("old".to_string()), "new", Duration::from_secs(5), near).ok(), Some(Some("old".to_string())));
+        assert!(started.elapsed() >= Duration::from_millis(100) && started.elapsed() < Duration::from_millis(600), "{:?}", started.elapsed());
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some("old".to_string())
+        };
+        assert_eq!(super::read_back_value(read, "new", Duration::from_secs(5), Instant::now()).ok(), Some(Some("old".to_string())));
+        assert_eq!(reads.get(), 1);
+    }
+
     /// Reference-gaps G5: a scroll's name is one of four directions, the vertical ones are up and
     /// down, and a scroll step is one small increment along its axis and none along the other.
     #[test]
@@ -4424,7 +4903,63 @@ mod tests {
         assert_eq!(sent(super::Waiting::Prepare), Some(false));
         assert_eq!(sent(super::Waiting::Act), None);
         assert_eq!(sent(super::Waiting::ReadBack), None);
-        assert_eq!(super::late_action_timeout().data, None);
+        assert_eq!(super::late_action_timeout(super::Delivery::Background).data, None);
+        assert_eq!(super::late_action_timeout(super::Delivery::Foreground).data, None);
+    }
+
+    /// Set-value-trust ticket 10: only a background action's watch goes on past its timeout, so only
+    /// its late timeout says the foreground is still given back; a foreground one says what any
+    /// timeout during the action says.
+    #[test]
+    fn only_a_background_late_timeout_says_the_foreground_is_given_back() {
+        let background = super::late_action_timeout(super::Delivery::Background).message;
+        assert!(background.contains("may still perform the action later") && background.contains("keeps giving the foreground back"), "{background}");
+        let foreground = super::late_action_timeout(super::Delivery::Foreground).message;
+        assert_eq!(foreground, super::action_timeout(super::Waiting::Act).message);
+        assert!(foreground.contains("may still perform the action later") && !foreground.contains("foreground back"), "{foreground}");
+    }
+
+    /// Set-value-trust ticket 09: only the timeout of a call still running looks for a dialog; one
+    /// it finds is named in the data with the input sent, and without one the timeout is unchanged.
+    #[test]
+    fn a_late_set_value_timeout_names_the_dialog_the_app_waits_on() {
+        use super::Halted;
+        let late = || Halted::Late(super::late_action_timeout(super::Delivery::Background));
+        let dialog = json!({ "window_id": "77", "title": "Rename File", "buttons": ["&Yes", "&No"] });
+        let named = super::name_waiting_dialog(late(), super::Delivery::Background, || Some(dialog.clone()));
+        assert_eq!(named.code, "input_failed");
+        assert_eq!(named.data, Some(json!({ "dialog": dialog, "input_sent": true })));
+        assert!(named.message.contains("window_id 77") && named.message.contains("whether the value was applied is not known"), "{}", named.message);
+        assert!(!named.message.contains("not applied"), "{}", named.message);
+        let (activate, click) = (named.message.find("computer_activate_window"), named.message.find("foreground click"));
+        assert!(activate.is_some() && activate < click, "set-value-trust ticket 10: activate before the click: {}", named.message);
+
+        let plain = super::name_waiting_dialog(late(), super::Delivery::Background, || None);
+        assert_eq!((plain.message, plain.data), (super::late_action_timeout(super::Delivery::Background).message, None));
+
+        let other = super::name_waiting_dialog(Halted::Failed(super::action_timeout(super::Waiting::ReadBack)), super::Delivery::Background, || panic!("looked for a dialog"));
+        assert_eq!(other.message, super::action_timeout(super::Waiting::ReadBack).message);
+
+        // The gate: a foreground failure, even the late timeout, never looks for a dialog.
+        let foreground = super::name_waiting_dialog(Halted::Late(super::late_action_timeout(super::Delivery::Foreground)), super::Delivery::Foreground, || panic!("looked for a dialog"));
+        assert_eq!(foreground.message, super::late_action_timeout(super::Delivery::Foreground).message);
+    }
+
+    /// Set-value-trust ticket 10: the late timeout is known by how it ended, not by its text: one
+    /// whose text is worded otherwise still has its dialog named, and a failure that only reads like
+    /// it never looks for a dialog.
+    #[test]
+    fn the_late_timeout_is_known_by_how_it_ended_not_by_its_text() {
+        use super::Halted;
+        let reworded = super::Failure::from(("input_failed".to_string(), "Reworded: the app has not answered yet.".to_string()));
+        let dialog = json!({ "window_id": "78", "title": "Rename", "buttons": ["&Yes", "&No"] });
+        let named = super::name_waiting_dialog(Halted::Late(reworded), super::Delivery::Background, || Some(dialog.clone()));
+        assert_eq!(named.data, Some(json!({ "dialog": dialog, "input_sent": true })), "{}", named.message);
+        assert!(named.message.contains("window_id 78"), "{}", named.message);
+
+        let lookalike = Halted::Failed(super::late_action_timeout(super::Delivery::Background));
+        let answered = super::name_waiting_dialog(lookalike, super::Delivery::Background, || panic!("looked for a dialog for a failure that only reads like the late timeout"));
+        assert_eq!(answered.data, None);
     }
 
     /// Review minor 3: a stop after the action says it was taken and is not to be repeated.
@@ -4746,5 +5281,359 @@ mod late_watch_tests {
             panic!("a job that panics");
         }));
         assert!(panicked.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod read_back_tests {
+    use super::read_back_matches;
+
+    #[test]
+    fn line_breaks_stored_as_cr_lf_or_cr_are_what_was_sent() {
+        let sent = "one\ntwo\n\nthree";
+        assert!(read_back_matches("one\ntwo\n\nthree", sent));
+        assert!(read_back_matches("one\r\ntwo\r\n\r\nthree", sent));
+        assert!(read_back_matches("one\rtwo\r\rthree", sent));
+        assert!(read_back_matches("one\r\ntwo\n\nthree", sent), "mixed endings");
+    }
+
+    #[test]
+    fn a_really_different_value_is_not_what_was_sent() {
+        let sent = "one\ntwo\nthree";
+        assert!(!read_back_matches("one\r\ntwo\r\nthree!", sent), "one more character");
+        assert!(!read_back_matches("one\r\ntwo", sent), "one line less");
+        assert!(!read_back_matches("one\r\ntwo\r\n\r\nthree", sent), "one line more");
+        assert!(!read_back_matches("one two three", sent), "line breaks that became spaces");
+        assert!(!read_back_matches("", sent));
+    }
+}
+
+#[cfg(test)]
+mod dialog_push_button_tests {
+    use super::is_dialog_push_button;
+
+    /// Set-value-trust ticket 07: a common file dialog's Save button is a `Button` with the default
+    /// push-button style in the `#32770` dialog; a plain push button there counts too.
+    #[test]
+    fn a_dialogs_push_buttons_are_recognised() {
+        assert!(is_dialog_push_button("Button", 0x5001_0001, "#32770"), "default push button");
+        assert!(is_dialog_push_button("Button", 0x5001_0000, "#32770"), "push button");
+        assert!(is_dialog_push_button("button", 0x0000_0000, "#32770"), "class names are case-insensitive");
+    }
+
+    /// Other kinds of `Button`, other classes, and push buttons outside a dialog keep Invoke.
+    #[test]
+    fn other_buttons_keep_invoke() {
+        assert!(!is_dialog_push_button("Button", 0x5001_0003, "#32770"), "auto check box");
+        assert!(!is_dialog_push_button("Button", 0x5001_0009, "#32770"), "auto radio button");
+        assert!(!is_dialog_push_button("Button", 0x5000_0007, "#32770"), "group box");
+        assert!(!is_dialog_push_button("Button", 0x5001_000B, "#32770"), "owner-drawn");
+        assert!(!is_dialog_push_button("Button", 0x5001_000C, "#32770"), "split button");
+        assert!(!is_dialog_push_button("Button", 0x5001_0001, "CUMCP_FIXTURE"), "a push button of an ordinary window");
+        assert!(!is_dialog_push_button("DirectUIHWND", 0x5001_0001, "#32770"), "another class");
+    }
+}
+
+#[cfg(test)]
+mod click_button_tests {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, HMENU, MSG, WINDOW_EX_STYLE,
+        WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    use super::{click_button, command_wparam};
+
+    /// `WM_COMMAND`s the test window got from its button (id, `BN_CLICKED`, the button's handle),
+    /// how many of them came while the button had the keyboard focus, and whether the window is
+    /// inside its long job.
+    static CLICKS: AtomicUsize = AtomicUsize::new(0);
+    static CLICKS_WITH_FOCUS: AtomicUsize = AtomicUsize::new(0);
+    static BUTTON: AtomicIsize = AtomicIsize::new(0);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    const BUTTON_ID: usize = 1;
+
+    /// Counts the button's clicks, and those that came with the focus on the button; on `WM_APP` it
+    /// is busy for 2.5 s without taking messages, as an app is while it works on something else.
+    unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match message {
+            WM_COMMAND if wparam.0 & 0xFFFF == BUTTON_ID && wparam.0 >> 16 == 0 && lparam.0 == BUTTON.load(Ordering::SeqCst) => {
+                CLICKS.fetch_add(1, Ordering::SeqCst);
+                if GetFocus().0 as isize == lparam.0 {
+                    CLICKS_WITH_FOCUS.fetch_add(1, Ordering::SeqCst);
+                }
+                LRESULT(0)
+            }
+            WM_APP => {
+                BUSY.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2500));
+                BUSY.store(false, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+
+    /// Set-value-trust ticket 07 (review finding I1): a click sent to the button of an app that is
+    /// busy for longer than the click's wait must still happen once the app is back at its messages.
+    /// The wait ending is not the click being given up (Windows withdraws a message sent with
+    /// `SendMessageTimeoutW` that the receiver did not retrieve in time).
+    #[test]
+    fn a_click_on_a_busy_app_happens_when_the_app_is_back_at_its_messages() {
+        let (sender, receiver) = mpsc::channel::<(isize, isize)>();
+        let window_thread = std::thread::spawn(move || unsafe {
+            let class = WNDCLASSW { lpfnWndProc: Some(window_proc), lpszClassName: w!("CUMCP_CLICK_UNIT"), ..Default::default() };
+            RegisterClassW(&class);
+            let dialog = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("CUMCP_CLICK_UNIT"), w!("cumcp-unit"), WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, None, None, None, None)
+                .expect("a window");
+            let button = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Save"),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                10,
+                80,
+                30,
+                Some(dialog),
+                Some(HMENU(BUTTON_ID as *mut core::ffi::c_void)),
+                None,
+                None,
+            )
+            .expect("a button");
+            BUTTON.store(button.0 as isize, Ordering::SeqCst);
+            sender.send((dialog.0 as isize, button.0 as isize)).expect("hand over the windows");
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        });
+        let (dialog, button) = receiver.recv_timeout(Duration::from_secs(5)).expect("the windows");
+        let (dialog, button) = (HWND(dialog as *mut core::ffi::c_void), HWND(button as *mut core::ffi::c_void));
+
+        unsafe { PostMessageW(Some(dialog), WM_APP, WPARAM(0), LPARAM(0)) }.expect("post the long job");
+        let busy_since = Instant::now();
+        while !BUSY.load(Ordering::SeqCst) {
+            assert!(busy_since.elapsed() < Duration::from_secs(5), "the window never got busy");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let answer = unsafe { click_button(button, Instant::now() + Duration::from_secs(3)) };
+        assert!(answer.is_ok(), "the click was not accepted: {:?}", answer.as_ref().err());
+
+        // The app's job ends 2.5 s after it began; the click is handled right after it.
+        let waited = Instant::now();
+        while CLICKS.load(Ordering::SeqCst) == 0 && waited.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let clicks = CLICKS.load(Ordering::SeqCst);
+        let with_focus = CLICKS_WITH_FOCUS.load(Ordering::SeqCst);
+        unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) }.expect("close the window");
+        window_thread.join().expect("the window thread");
+        assert_eq!(clicks, 1, "the answer was ok but the click did not reach the dialog as the button's command (its id, BN_CLICKED, its handle)");
+        // Round 2: a button that is clicked takes the focus, which activates its dialog; the system
+        // then raises a foreground event for the dialog and the helper reports a restore.
+        assert_eq!(with_focus, 0, "the button took the keyboard focus, which activates its dialog");
+    }
+
+    /// A control id that fits the low word of `wParam` and is not 0 goes out as the button's own
+    /// command; 0 cannot be told from "no id", and an id that does not fit would be cut: those two
+    /// keep `BM_CLICK`.
+    #[test]
+    fn only_a_usable_control_id_is_sent_as_a_command() {
+        assert_eq!(command_wparam(1), Some(1), "a file dialog's Save button");
+        assert_eq!(command_wparam(2), Some(2));
+        assert_eq!(command_wparam(0xFFFF), Some(0xFFFF), "the largest id the low word holds");
+        assert_eq!(command_wparam(0), None, "no id, or the system could not tell");
+        assert_eq!(command_wparam(0x1_0000), None, "an id the low word cannot hold");
+        assert_eq!(command_wparam(-1), None, "an id the low word cannot hold");
+    }
+}
+
+#[cfg(test)]
+mod file_name_box_tests {
+    use super::is_file_name_edit;
+
+    /// Set-value-trust ticket 05: the common file dialog's file name box is an Edit with id 1001 in
+    /// a ComboBox in a FloatNotifySink; the spike read these from Notepad's Save As and Open.
+    #[test]
+    fn the_file_dialogs_file_name_edit_is_recognised() {
+        assert!(is_file_name_edit("Edit", 1001, "ComboBox", "FloatNotifySink"));
+        assert!(is_file_name_edit("edit", 1001, "combobox", "floatnotifysink"), "class names are case-insensitive");
+    }
+
+    /// The same dialog's address bar is `ComboBoxEx32 > ComboBox > Edit`, and an ordinary edit or a
+    /// combo box's edit elsewhere has another parent or id: those keep SetValue.
+    #[test]
+    fn other_edits_are_not_the_file_name_box() {
+        assert!(!is_file_name_edit("Edit", 1001, "ComboBox", "ComboBoxEx32"), "the address bar");
+        assert!(!is_file_name_edit("Edit", 1001, "CUMCP_FIXTURE", "#32770"), "an edit with the same id elsewhere");
+        assert!(!is_file_name_edit("Edit", 1001, "ComboBox", "#32770"), "a dialog's own combo box");
+        assert!(!is_file_name_edit("Edit", 1002, "ComboBox", "FloatNotifySink"), "another id");
+        assert!(!is_file_name_edit("RichEdit20W", 1001, "ComboBox", "FloatNotifySink"), "another class");
+    }
+}
+
+#[cfg(test)]
+mod shell_item_tests {
+    use super::shell_item_in;
+
+    const ITEM: (&str, &str) = ("UIItem", "DirectUI");
+    const VIEW: (&str, &str) = ("UIItemsView", "DirectUI");
+    const NAME: (&str, &str) = ("UIProperty", "DirectUI");
+    const SHELL_VIEW: (&str, &str) = ("SHELLDLL_DefView", "Win32");
+
+    /// Set-value-trust ticket 08: a File Explorer (or common file dialog) list item is a `UIItem`
+    /// in a `UIItemsView`, both DirectUI, as read from a real window; it is selected itself.
+    #[test]
+    fn an_item_of_the_shell_item_view_is_selected_first() {
+        assert_eq!(shell_item_in(&[ITEM, VIEW, SHELL_VIEW]), Some(0));
+        assert_eq!(shell_item_in(&[ITEM, VIEW]), Some(0), "the view as the last ancestor read");
+        assert_eq!(shell_item_in(&[("uiitem", "directui"), ("uiitemsview", "directui")]), Some(0), "names are case-insensitive");
+    }
+
+    /// An item in a group of a grouped view (Downloads groups by date) has the group between it and
+    /// the view; up to two such DirectUI elements are allowed. The group's class was not measured.
+    #[test]
+    fn an_item_of_a_grouped_view_is_selected_first() {
+        assert_eq!(shell_item_in(&[ITEM, ("UIGroupItem", "DirectUI"), VIEW]), Some(0));
+        assert_eq!(shell_item_in(&[ITEM, ("Group", "DirectUI"), ("Group", "DirectUI"), VIEW]), Some(0));
+        assert_eq!(shell_item_in(&[ITEM, ("Group", "DirectUI"), ("Group", "DirectUI"), ("Group", "DirectUI"), VIEW]), None, "too deep");
+        assert_eq!(shell_item_in(&[ITEM, ("Group", "Win32"), VIEW]), None, "a non-DirectUI element in between");
+    }
+
+    /// The item's name column (`UIProperty` edit) writes the same rename: its item is selected first.
+    #[test]
+    fn a_property_edit_of_a_shell_item_selects_its_item_first() {
+        assert_eq!(shell_item_in(&[NAME, ITEM, VIEW, SHELL_VIEW]), Some(1));
+        assert_eq!(shell_item_in(&[NAME, ITEM, ("UIGroupItem", "DirectUI"), VIEW]), Some(1));
+    }
+
+    /// Everything else keeps a plain SetValue: other classes, other parents, other frameworks.
+    #[test]
+    fn other_elements_are_written_as_before() {
+        assert_eq!(shell_item_in(&[("", "Win32"), ("SysListView32", "Win32")]), None, "a Win32 ListView item");
+        assert_eq!(shell_item_in(&[("ListViewItem", "WPF"), ("ListView", "WPF")]), None, "a WPF list item");
+        assert_eq!(shell_item_in(&[("ListViewItem", "XAML"), ("ListView", "XAML")]), None, "a XAML list item");
+        assert_eq!(shell_item_in(&[("UIItem", "DirectUI"), ("UIList", "DirectUI")]), None, "another parent class");
+        assert_eq!(shell_item_in(&[("UIItem", "DirectUI")]), None, "no ancestor read");
+        assert_eq!(shell_item_in(&[("UIItem", "Win32"), VIEW]), None, "another framework");
+        assert_eq!(shell_item_in(&[("UIItem", "DirectUI"), ("UIItemsView", "Win32")]), None, "a view of another framework");
+        assert_eq!(shell_item_in(&[("UIItemX", "DirectUI"), VIEW]), None, "another class");
+        assert_eq!(shell_item_in(&[VIEW, SHELL_VIEW]), None, "the view itself");
+        assert_eq!(shell_item_in(&[("Edit", "Win32"), ("ComboBox", "Win32"), ("FloatNotifySink", "Win32")]), None, "the file name box");
+        assert_eq!(shell_item_in(&[NAME, ("UIList", "DirectUI"), VIEW]), None, "a property edit outside an item");
+        assert_eq!(shell_item_in(&[NAME, VIEW]), None, "a property edit straight in the view");
+        assert_eq!(shell_item_in(&[("UIProperty", "Win32"), ITEM, VIEW]), None, "a property of another framework");
+        assert_eq!(shell_item_in(&[]), None);
+    }
+
+    use super::{no_selection_item, select_then_write, select_with, Step, Waiting};
+    use crate::protocol::Failure;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    fn not_sent(failure: &Failure) -> Option<bool> {
+        failure.data.as_ref().and_then(|data| data.get("input_sent")).and_then(|sent| sent.as_bool())
+    }
+
+    fn com_error(code: u32) -> windows::core::Error {
+        windows::core::Error::new(windows::core::HRESULT(code as i32), "test")
+    }
+
+    /// `write_value`'s order for a shell item, with `select` standing for `select_only`: the write
+    /// counted in `wrote`, and the step to read whether the action was marked as begun.
+    fn write_after(select: impl FnOnce(&Step) -> Result<(), Failure>) -> (Result<(), Failure>, bool, Step) {
+        let step = Step::new(Instant::now() + Duration::from_secs(60));
+        let wrote = Cell::new(false);
+        let result = select_then_write(Some(|| select(&step)), &step, || {
+            wrote.set(true);
+            Ok(())
+        });
+        (result, wrote.get(), step)
+    }
+
+    /// Set-value-trust ticket 08, criterion 4: a select the app refuses writes nothing, does not begin
+    /// the action, and says no input was sent (the server's `sent: false`, `not_performed`).
+    #[test]
+    fn a_shell_item_the_app_refuses_to_select_is_not_written() {
+        const E_FAIL: u32 = 0x8000_4005;
+        let (result, wrote, step) = write_after(|step| select_with(|| Err(com_error(E_FAIL)), || Some(true), step));
+        let failure = result.err().expect("a refused select fails");
+        assert_eq!(failure.code, "input_failed");
+        assert_eq!(not_sent(&failure), Some(false), "{:?}", failure.data);
+        assert!(!wrote, "nothing is written after a refused select");
+        assert_eq!(step.now(), Waiting::Prepare, "the action is not begun");
+    }
+
+    /// An item that does not read back as selected within the read-back wait (an app that did not
+    /// answer, or one that ignored the select) is not written either.
+    #[test]
+    fn a_shell_item_that_does_not_show_selected_is_not_written() {
+        for read in [Some(false), None] {
+            let (result, wrote, step) = write_after(|step| select_with(|| Ok(()), move || read, step));
+            let failure = result.err().expect("an item not shown selected fails");
+            assert_eq!(failure.code, "input_failed", "read {read:?}");
+            assert_eq!(not_sent(&failure), Some(false), "read {read:?}: {:?}", failure.data);
+            assert!(!wrote, "read {read:?}: nothing is written");
+            assert_eq!(step.now(), Waiting::Prepare);
+        }
+    }
+
+    /// An item without the SelectionItem pattern is `not_supported` (an item gone is
+    /// `element_not_found`), not sent, and not written.
+    #[test]
+    fn a_shell_item_that_cannot_be_selected_is_not_written() {
+        const E_NOINTERFACE: u32 = 0x8000_4002;
+        const UIA_E_ELEMENTNOTAVAILABLE: u32 = 0x8004_0201;
+        for (error, code) in [(E_NOINTERFACE, "not_supported"), (UIA_E_ELEMENTNOTAVAILABLE, "element_not_found")] {
+            let (result, wrote, step) = write_after(|_| Err(no_selection_item(&com_error(error))));
+            let failure = result.err().expect("an item that cannot be selected fails");
+            assert_eq!(failure.code, code);
+            assert_eq!(not_sent(&failure), Some(false), "{code}: {:?}", failure.data);
+            assert!(!wrote, "{code}: nothing is written");
+            assert_eq!(step.now(), Waiting::Prepare);
+        }
+    }
+
+    /// `Step::still_wanted`: a caller that gave up before the select gets no select and no write;
+    /// its timeout says `Prepare`, so nothing was sent.
+    #[test]
+    fn a_select_its_caller_gave_up_on_is_not_tried() {
+        let selects = Cell::new(0);
+        let step = Step::new(Instant::now() + Duration::from_secs(60));
+        step.abandon();
+        let failure = select_with(
+            || {
+                selects.set(selects.get() + 1);
+                Ok(())
+            },
+            || Some(true),
+            &step,
+        )
+        .err()
+        .expect("refused for a caller that gave up");
+        assert_eq!(selects.get(), 0, "no select is tried");
+        assert_eq!(not_sent(&failure), Some(false), "{:?}", failure.data);
+        assert_eq!(step.now(), Waiting::Prepare);
+    }
+
+    /// A select that shows the item selected goes on to the write, the action marked as begun.
+    #[test]
+    fn a_shell_item_shown_selected_is_written() {
+        let (result, wrote, step) = write_after(|step| select_with(|| Ok(()), || Some(true), step));
+        assert!(result.is_ok());
+        assert!(wrote);
+        assert_eq!(step.now(), Waiting::Act);
     }
 }

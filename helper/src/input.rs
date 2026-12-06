@@ -120,7 +120,7 @@ fn sends_content(keys: &[VIRTUAL_KEY]) -> bool {
     let character = keys.iter().any(|key| key.0 == VK_SPACE.0 || (b'A' as u16..=b'Z' as u16).contains(&key.0) || (b'0' as u16..=b'9' as u16).contains(&key.0));
     character && !win && ctrl == alt
 }
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
 // Ticket 163: every SendInput is recorded as the helper's injected input.
 use crate::nudge::send_input;
@@ -136,10 +136,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumThreadWindows, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    BringWindowToTop, EnumChildWindows, EnumThreadWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     PeekMessageW, PostMessageW, MSG, PM_NOREMOVE,
     IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, GA_ROOTOWNER, GW_HWNDPREV,
-    GW_OWNER, GWL_EXSTYLE,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXVIRTUALSCREEN, SM_SWAPBUTTON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_NULL,
     WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowFromPoint, GA_PARENT, GA_ROOT,
@@ -397,6 +397,68 @@ unsafe fn dialog_open(dialog: Option<HWND>) -> Failure {
         message: format!("The target window has an open dialog (window_id {window_id}, title \"{title}\"), so no input was sent. Target the dialog instead."),
         data: Some(serde_json::json!({ "window_id": window_id, "title": title })),
     }
+}
+
+/// Set-value-trust ticket 09: at most this many button texts name a dialog (`waiting_dialog`).
+const DIALOG_BUTTONS: usize = 8;
+
+/// Set-value-trust ticket 09: the characters of a dialog's title or of a button text that
+/// `waiting_dialog` keeps.
+const DIALOG_TEXT_CHARS: usize = 80;
+
+/// Set-value-trust ticket 09: the dialog the target has open now, as `{ window_id, title, buttons }`,
+/// for a background `set_value` whose call was still running at its timeout: the app opened it
+/// during the write (the checks before the action refuse a target that has one) and waits there for
+/// an answer. Judged as `blocking_dialog` judges one (`is_dialog_of`), but only a dialog it can name;
+/// None when there is none. Win32 reads only, none of which sends the app a message (it may not be
+/// answering): the title and the texts of its visible `Button` children (`GetWindowTextW` reads
+/// another process's window text without asking it), at most `DIALOG_BUTTONS`, each cut to
+/// `DIALOG_TEXT_CHARS`. Nothing is clicked or closed.
+pub(crate) unsafe fn waiting_dialog(hwnd: HWND) -> Option<Value> {
+    let dialog = top_level_windows().ok()?.into_iter().find(|window| is_dialog_of(*window, hwnd))?;
+    let cut = |text: String| text.chars().take(DIALOG_TEXT_CHARS).collect::<String>();
+    let buttons: Vec<String> = dialog_buttons(dialog).into_iter().map(cut).collect();
+    Some(serde_json::json!({ "window_id": (dialog.0 as isize).to_string(), "title": cut(window_text(dialog)), "buttons": buttons }))
+}
+
+/// The texts of `dialog`'s visible buttons (`is_answer_button`: its children and theirs), in
+/// z-order, at most `DIALOG_BUTTONS`; a button without text is left out.
+unsafe fn dialog_buttons(dialog: HWND) -> Vec<String> {
+    unsafe extern "system" fn collect(child: HWND, list: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `list` is the address of the vector below, which outlives the enumeration.
+        let buttons = unsafe { &mut *(list.0 as *mut Vec<String>) };
+        let mut class = [0u16; 32];
+        let length = unsafe { GetClassNameW(child, &mut class) }.max(0) as usize;
+        let style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) } as u32;
+        if is_answer_button(&String::from_utf16_lossy(&class[..length]), style) && unsafe { IsWindowVisible(child) }.as_bool() {
+            let text = window_text(child);
+            if !text.is_empty() {
+                buttons.push(text);
+            }
+        }
+        windows::core::BOOL::from(buttons.len() < DIALOG_BUTTONS)
+    }
+    let mut buttons: Vec<String> = Vec::new();
+    let _ = EnumChildWindows(Some(dialog), Some(collect), LPARAM(&mut buttons as *mut Vec<String> as isize));
+    buttons
+}
+
+/// Whether a child window of class `class` and window style `style` is one of a dialog's buttons
+/// that answer it (`dialog_buttons`). Set-value-trust ticket 10: the `Button` class also draws check
+/// boxes, radio buttons and group boxes (told by the type in the style's low four bits), whose
+/// texts are no answer; every other kind (push, default push, owner-drawn, split, command link) is
+/// a button a user presses.
+fn is_answer_button(class: &str, style: u32) -> bool {
+    const BS_TYPEMASK: u32 = 0x0F;
+    const BS_CHECKBOX: u32 = 0x02;
+    const BS_AUTOCHECKBOX: u32 = 0x03;
+    const BS_RADIOBUTTON: u32 = 0x04;
+    const BS_3STATE: u32 = 0x05;
+    const BS_AUTO3STATE: u32 = 0x06;
+    const BS_GROUPBOX: u32 = 0x07;
+    const BS_AUTORADIOBUTTON: u32 = 0x09;
+    class.eq_ignore_ascii_case("Button")
+        && !matches!(style & BS_TYPEMASK, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_RADIOBUTTON | BS_3STATE | BS_AUTO3STATE | BS_GROUPBOX | BS_AUTORADIOBUTTON)
 }
 
 /// Checked after `ready_for_input` and before any pointer input: each screen point must be on a
@@ -3218,6 +3280,24 @@ mod tests {
 
     fn key_flags(key: VIRTUAL_KEY, up: bool) -> KEYBD_EVENT_FLAGS {
         unsafe { key_input(key, up).Anonymous.ki.dwFlags }
+    }
+
+    /// Set-value-trust ticket 10: a waiting dialog's buttons are its push buttons (plain, default,
+    /// and the other button kinds a user presses); the `Button` class's check boxes, radio buttons
+    /// and group boxes are not buttons that answer it, so their texts are not listed.
+    #[test]
+    fn a_dialogs_answer_buttons_leave_out_check_boxes_radio_buttons_and_group_boxes() {
+        let visible_child = 0x5001_0000;
+        assert!(is_answer_button("Button", visible_child), "push button");
+        assert!(is_answer_button("Button", visible_child | 0x1), "default push button");
+        assert!(is_answer_button("button", visible_child | 0x1), "class names compare without case");
+        assert!(is_answer_button("Button", visible_child | 0xB), "owner-drawn button");
+        assert!(is_answer_button("Button", visible_child | 0xC), "split button");
+        assert!(is_answer_button("Button", visible_child | 0xE), "command link");
+        for (kind, name) in [(0x2, "check box"), (0x3, "auto check box"), (0x4, "radio button"), (0x5, "three-state"), (0x6, "auto three-state"), (0x7, "group box"), (0x9, "auto radio button")] {
+            assert!(!is_answer_button("Button", visible_child | kind), "{name}");
+        }
+        assert!(!is_answer_button("Static", visible_child), "another class");
     }
 
     /// The arrows and the Home/End/PageUp/PageDown/Insert/Delete block must carry

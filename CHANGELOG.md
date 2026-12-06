@@ -7,6 +7,86 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- A successful `computer_set_value` carries `read_back_matches` (`true` or
+  `false`) in its `structuredContent` and in the log's `tool_call`, so a client
+  that sees only the structured result can tell whether the field reads back as
+  sent. It is absent for a password field and for a field that could not be read
+  back. The text of the result is unchanged. Called alone, a read-back that
+  differs is still a success with a warning.
+- A new error code, `read_back_mismatch`, only on a `computer_batch` step: a
+  `set_value` step whose field still reads differently after the read-back is
+  now a failed step (`sent: true`, `outcome: unknown`), and the batch stops
+  there; the steps after it are not run, and the message asks the AI to look at
+  the window and send only what is missing. The foreground notices of that step
+  (`restore_failed`, `foreground_restored`) stay on its line. A single
+  `computer_set_value` never returns it. The `deskpass` skill, its error
+  reference, the tool descriptions and `docs/development.md` describe it.
+- A background `computer_set_value` that makes the app open its own dialog (File
+  Explorer asking about a name that already exists, or a changed extension) is
+  still `input_failed` after about 3 seconds with `sent: true` and
+  `outcome: unknown`, but now names the dialog (window id, title, push
+  buttons; check boxes, radio buttons and group boxes are not listed) in its
+  text and in `structuredContent.dialog`, says it is not known whether the
+  value was applied until the dialog is answered (the app may be asking before
+  it applies it; File Explorer does not rename until then), and says to bring
+  the dialog to the front with `computer_activate_window` first, since another
+  window may lie over it, then to answer it with a screenshot and a foreground
+  click or key. Deskpass does not answer it. The skill's error reference
+  describes it.
+
+### Changed
+
+- The read-back of `computer_set_value` treats a line break as the same
+  whether it is CR LF, CR or LF, so a multi-line field (Notepad, for example)
+  that stores the new line it was sent as CR LF no longer reads as "not what
+  was sent".
+- When the first read-back of `computer_set_value` differs, the helper reads
+  again briefly before deciding, and stops at once on a match, so an app that
+  applies the value a moment late (File Explorer renaming an item) reads as
+  sent. The limit is in `docs/development.md`.
+- The `deskpass` skill says that a web page's select box and date input are not
+  for `computer_set_value` (focus the element and use the keyboard), that the
+  file name box of a file dialog takes it, and that a batch stops on
+  `read_back_mismatch`.
+
+### Fixed
+
+- A foreground `computer_set_value` or element action whose app did not answer
+  within its time limit said Deskpass keeps giving the foreground back if the
+  app takes it, but only a background action does that. Its message now says
+  only that the app may still perform the action later.
+- `computer_set_value` on the file name box of a common file dialog (Save As,
+  Open) with a name already in it reported "reads back as sent", but the dialog
+  used the old name and saved the file under it, in the folder the dialog was
+  showing. The text now goes in as an edit, in the background and without moving
+  the keyboard focus, so the dialog uses it. Old-style file dialogs and an Office
+  app's own Save As screen are not recognised and behave as before.
+- `computer_element_action` `invoke` in the background on a dialog's button
+  (a file dialog's Save button, a message box's buttons), while another window
+  was in front answered ok (with the foreground given back) but the dialog did
+  not act on the click. The click is now delivered as the command the button
+  sends to its dialog, queued for the app without giving the button the
+  keyboard focus, so the click works, also when the app is busy for a moment,
+  and the click itself no longer makes the dialog take the foreground, so the
+  window in front stays in front and no restore is reported for it.
+  The answer does not wait for a prompt the click opens (overwrite this file?)
+  to be closed: it comes after a short bounded wait (at most 1 second) for the
+  app to answer. Other elements, and `foreground` delivery, are unchanged.
+- `computer_set_value` on an item of File Explorer's file list (or a file
+  dialog's) renamed the items that were selected instead of that item, as
+  File Explorer writes the value into the selection with the item added to it;
+  since a renamed item stays selected, a run of renames went wrong from the
+  third. The item is now made the only selected one before its value is
+  written, so the rename goes to that item and the AI needs no `select` first.
+  This changes the user's selection in that window. When the item cannot be
+  selected, nothing is written (`sent: false`, `outcome: not_performed`). Other
+  apps' list items and fields are unchanged. The tool description, the
+  `deskpass` skill and `docs/development.md` say so.
+
 ## [0.3.1] - 2026-12-03
 
 ### Changed

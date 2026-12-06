@@ -363,3 +363,26 @@ test("computer_batch lists action_id for the whole batch, and its steps do not; 
     await harness.close();
   }
 });
+
+test("set-value-trust 03: a batch stopped by a set_value read-back mismatch is kept: a resend gets the same result and nothing is sent again", async () => {
+  const set = { action: "set_value", window_id: "5", element_index: 1, value: "S3cret-7781" };
+  const tree = { result: { tree_id: "t1", window_title: "Demo", elements: [{ depth: 0, index: 1, role: "edit", name: "Name", states: [], actions: ["click", "set_value"] }] } };
+  const harness = await connectServer(options({}, { get_ui_tree: [tree], set_value: [{ result: { read_back: "Hello", read_back_matches: false } }, { result: { read_back: "x", read_back_matches: true } }] }));
+  try {
+    await call(harness, { name: "computer_get_ui_tree", arguments: { window_id: "5" } });
+    const first = await call(harness, batch([set, TYPE], "m1"));
+    assert.equal(first.isError, true);
+    assert.equal(textContent(first).split("\n")[0], "read_back_mismatch");
+    const again = await call(harness, batch([set, TYPE], "m1"));
+    assert.equal(isReplay(again), true, textContent(again));
+    assert.equal(again.isError, true);
+    assert.deepEqual(again.structuredContent, { ...first.structuredContent, replayed: true });
+    assert.deepEqual(again.structuredContent?.steps, [{ step: 1, action: "set_value", code: "read_back_mismatch", sent: true, outcome: "unknown" }]);
+    assert.equal(textContent(again).split("\n").slice(1).join("\n"), textContent(first));
+    const all = await methods(harness);
+    assert.equal(all.filter((method) => method === "set_value").length, 1);
+    assert.equal(all.includes("type_text"), false);
+  } finally {
+    await harness.close();
+  }
+});

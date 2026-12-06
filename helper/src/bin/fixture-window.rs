@@ -217,12 +217,29 @@ thread_local! {
     /// the edit, as an editor does, so every key typed while it is in front lands in the edit
     /// (its `len=` counts them). Without it, activation focuses the window itself.
     static EDIT_KEEPS_FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `--dialog-on-change` (set-value-trust ticket 09): a change of the main edit's text opens the
+    /// fixture's modal dialog (`open_modal_dialog`, title `CUMCP_DIALOG ...`, button "OK") inside
+    /// the EN_CHANGE handler, so the WM_SETTEXT behind a UI Automation SetValue does not return until
+    /// the dialog is closed, as File Explorer's rename does while its own dialog asks. Records
+    /// `dialog:open`, then `dialog:closed:<how>`. A change while the dialog is open opens no other.
+    static DIALOG_ON_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIALOG_ON_CHANGE_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `--list-ignores-wheel` (reference-gaps G5, with `--ui-content`): the list box swallows
     /// WM_MOUSEWHEEL and WM_MOUSEHWHEEL, like an app (Edge) that ignores a posted wheel message
     /// while its UI Automation ScrollPattern still scrolls it.
     static LIST_IGNORES_WHEEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The list box's own window procedure, which `list_subclass` passes messages on to.
     static LIST_PROC: std::cell::Cell<WNDPROC> = const { std::cell::Cell::new(None) };
+    /// `--set-value-fields` (set-value-trust ticket 02): the fixture is 460 high instead of 360 and
+    /// has three more edits below the others, see `create_set_value_fields`.
+    static SET_VALUE_FIELDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The `--set-value-fields` edits' own window procedures, which `set_value_field_subclass`
+    /// passes messages on to: late, never, lines.
+    static FIELD_PROCS: std::cell::Cell<[WNDPROC; 3]> = const { std::cell::Cell::new([None; 3]) };
+    /// The text another thread last set on the late edit, applied when `LATE_TIMER_ID` fires.
+    static LATE_PENDING: RefCell<Option<Vec<u16>>> = const { RefCell::new(None) };
+    /// How many times another thread read the never edit's text (WM_GETTEXT); `NEVER_READS` asks.
+    static NEVER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The text of the `--ui-controls` password box, which must never appear in a UI tree.
@@ -284,6 +301,9 @@ const ARM_COMMAND_HANG: u32 = WM_APP + 4;
 /// reads a toggle state before toggling), the UI thread stops that long, recording `hang:query`
 /// first. The app hangs before any action reaches it.
 const ARM_QUERY_HANG: u32 = WM_APP + 5;
+/// `--set-value-fields`: sent by a test, answers how many times another thread read the never
+/// edit's text so far (`NEVER_READS`).
+const NEVER_READS_QUERY: u32 = WM_APP + 6;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_GETSTATE: u32 = 0x00F2;
 
@@ -618,6 +638,14 @@ fn main() {
             run_present(instance, mode);
             return;
         }
+        if let Some((folder, name)) = save_dialog_args() {
+            run_save_dialog(&folder, &name);
+            return;
+        }
+        if let Some(folder) = std::env::args().skip_while(|arg| arg != "--open-dialog").nth(1) {
+            run_open_dialog(&folder);
+            return;
+        }
         let no_activate = std::env::args().any(|arg| arg == "--no-activate");
         let frame = std::env::args().any(|arg| arg == "--frame");
         let maximized = std::env::args().any(|arg| arg == "--maximized");
@@ -657,7 +685,10 @@ fn main() {
         UI_TEXT_LONG.with(|long| long.set(std::env::args().skip_while(|arg| arg != "--ui-text-long").nth(1).and_then(|value| value.parse().ok()).unwrap_or(0)));
         PASTE_AREA.with(|area| area.set(std::env::args().any(|arg| arg == "--paste-area")));
         EDIT_KEEPS_FOCUS.with(|keeps| keeps.set(std::env::args().any(|arg| arg == "--edit-keeps-focus")));
+        DIALOG_ON_CHANGE.with(|dialog| dialog.set(std::env::args().any(|arg| arg == "--dialog-on-change")));
         LIST_IGNORES_WHEEL.with(|ignores| ignores.set(std::env::args().any(|arg| arg == "--list-ignores-wheel")));
+        let set_value_fields = std::env::args().any(|arg| arg == "--set-value-fields");
+        SET_VALUE_FIELDS.with(|fields| fields.set(set_value_fields));
         if ui_section {
             register_class(instance, w!("CUMCP_SECTION"), Some(section_proc));
         }
@@ -700,7 +731,7 @@ fn main() {
         let (style, width, height) = if frame {
             (WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE | WS_CLIPCHILDREN, 640, 480)
         } else {
-            (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, if ui_content { 960 } else { 480 }, 360)
+            (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, if ui_content { 960 } else { 480 }, if set_value_fields { 460 } else { 360 })
         };
         // With the owned popup, the fixture window starts hidden: a popup is only listed once its
         // owner is visible, so showing the owner lists both at once, popup in front (owned
@@ -1239,6 +1270,82 @@ fn run_core_window_child(instance: windows::Win32::Foundation::HMODULE, parent: 
     }
 }
 
+/// `--save-dialog <folder> <name>` (set-value-trust ticket 05): instead of the fixture, the system
+/// Save dialog (IFileSaveDialog, title `CUMCP_SAVE`, its Save button labelled `CUMCP Save` and its
+/// file name box `CUMCP name:`) opens in `<folder>` with the existing file `<folder>\<name>` as the
+/// item to save (`SetSaveAsItem`, as Notepad prefills Save As for an open document) and no
+/// overwrite prompt. The fixture exits when the dialog closes. `SAVED_BY_FIXTURE` is written to the
+/// file the dialog returns only when that file is inside `<folder>`'s parent (the test's own temp
+/// folder); a path anywhere else is not written but recorded in `<folder>\..\outside.txt`, as a
+/// dialog that ignores its file name box saves into the folder it last remembered. With
+/// `--overwrite-prompt` (set-value-trust ticket 07) the dialog keeps its overwrite prompt, so Save
+/// of an existing name opens a modal confirmation instead of closing.
+fn save_dialog_args() -> Option<(String, String)> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--save-dialog" {
+            return Some((args.next()?, args.next()?));
+        }
+    }
+    None
+}
+
+const SAVED_BY_FIXTURE: &str = "saved by the fixture";
+
+unsafe fn run_save_dialog(folder: &str, name: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, FILEOPENDIALOGOPTIONS, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH};
+    let root = std::path::Path::new(folder).parent().expect("the start folder has a parent").to_path_buf();
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).expect("save dialog");
+    let start: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder), None).expect("start folder");
+    let prefilled: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(format!("{folder}\\{name}")), None).expect("prefilled file");
+    dialog.SetFolder(&start).expect("set folder");
+    dialog.SetSaveAsItem(&prefilled).expect("prefill");
+    dialog.SetTitle(w!("CUMCP_SAVE")).expect("title");
+    dialog.SetOkButtonLabel(w!("CUMCP Save")).expect("button label");
+    dialog.SetFileNameLabel(w!("CUMCP name:")).expect("file name label");
+    let options = dialog.GetOptions().expect("options");
+    if !std::env::args().any(|arg| arg == "--overwrite-prompt") {
+        dialog.SetOptions(FILEOPENDIALOGOPTIONS(options.0 & !FOS_OVERWRITEPROMPT.0)).expect("no overwrite prompt");
+    }
+    if dialog.Show(None).is_err() {
+        return;
+    }
+    let path = dialog.GetResult().and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH)).expect("chosen path");
+    let chosen = path.to_string().expect("path text");
+    CoTaskMemFree(Some(path.0 as *const core::ffi::c_void));
+    // Compared as the file system names them (long names, one case), the file not existing yet.
+    let inside = match (std::fs::canonicalize(&root), std::path::Path::new(&chosen).parent().map(std::fs::canonicalize)) {
+        (Ok(root), Some(Ok(parent))) => parent.starts_with(root),
+        _ => false,
+    };
+    if inside {
+        std::fs::write(&chosen, SAVED_BY_FIXTURE).expect("write the chosen file");
+    } else {
+        std::fs::write(root.join("outside.txt"), &chosen).expect("record the path outside");
+    }
+}
+
+/// `--open-dialog <folder>` (set-value-trust ticket 08): instead of the fixture, the system Open
+/// dialog (IFileOpenDialog, title `CUMCP_OPEN`) on `<folder>`, several items selectable at once
+/// (`FOS_ALLOWMULTISELECT`), as File Explorer's item view is. Its file list is the shell's item view
+/// (`UIItemsView` with `UIItem` items). The fixture exits when the dialog closes and opens nothing.
+unsafe fn run_open_dialog(folder: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT};
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).expect("open dialog");
+    let start: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder), None).expect("folder");
+    dialog.SetFolder(&start).expect("set folder");
+    dialog.SetTitle(w!("CUMCP_OPEN")).expect("title");
+    let options = dialog.GetOptions().expect("options");
+    dialog.SetOptions(FILEOPENDIALOGOPTIONS(options.0 | FOS_ALLOWMULTISELECT.0)).expect("multiselect");
+    let _ = dialog.Show(None);
+}
+
 /// The milliseconds given after `name` (`--slow-input 10`), or 0.
 fn millis_arg(name: &str) -> u64 {
     let mut args = std::env::args().skip(1);
@@ -1590,6 +1697,9 @@ unsafe extern "system" fn fixture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if UI_TEXT_BOX.with(|text| text.get()) {
                 create_ui_text(hwnd, instance);
             }
+            if SET_VALUE_FIELDS.with(|fields| fields.get()) {
+                create_set_value_fields(hwnd, instance);
+            }
             if millis_arg("--hang-on-clipboard-update") > 0 {
                 let _ = AddClipboardFormatListener(hwnd);
             }
@@ -1736,6 +1846,12 @@ unsafe extern "system" fn fixture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 record(&format!("combo:sel:{selected}"));
             } else if id == EDIT_ID && notify == EN_CHANGE {
                 publish();
+                if DIALOG_ON_CHANGE.with(|dialog| dialog.get()) && !DIALOG_ON_CHANGE_OPEN.with(|open| open.replace(true)) {
+                    record("dialog:open");
+                    let closed = open_modal_dialog(hwnd);
+                    DIALOG_ON_CHANGE_OPEN.with(|open| open.set(false));
+                    record(&format!("dialog:closed:{closed}"));
+                }
             } else if id == PASSWORD_ID && notify == EN_CHANGE {
                 // Its length only: the fixture never shows a password field's text.
                 let length = window_text(HWND(lparam.0 as *mut core::ffi::c_void)).chars().count();
@@ -1777,6 +1893,7 @@ unsafe extern "system" fn fixture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             QUERY_HANG_MS.with(|hang| hang.set(wparam.0 as u64));
             LRESULT(1)
         }
+        NEVER_READS_QUERY => LRESULT(NEVER_READS.with(|reads| reads.get()) as isize),
         WM_WINDOWPOSCHANGING if SLOW_RAISE_ARMED.with(|armed| armed.replace(false)) => {
             std::thread::sleep(std::time::Duration::from_millis(SLOW_RAISE_MS.with(|slow| slow.get())));
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1814,6 +1931,83 @@ unsafe fn create_read_only(hwnd: HWND, instance: windows::Win32::Foundation::HMO
 }
 
 const ES_MULTILINE: u32 = 0x4;
+
+const LATE_EDIT_ID: i32 = 1013;
+const NEVER_EDIT_ID: i32 = 1014;
+const LINES_EDIT_ID: i32 = 1015;
+/// The text the never edit holds and keeps.
+const NEVER_TEXT: &str = "Old name";
+/// How long after another thread set its text the late edit takes it: well inside `set_value`'s
+/// read-back wait (300 ms), well past its first read.
+const LATE_APPLY_MS: u32 = 150;
+const LATE_TIMER_ID: usize = 72;
+
+/// `--set-value-fields` (set-value-trust ticket 02): three edits at client y 370, below the others,
+/// for `set_value`'s read-back. Each one acts only on a WM_SETTEXT sent from another thread (as UI
+/// Automation's SetValue sends it), recording what it did:
+/// - the late edit, (10, 370) 140x24, empty: keeps its text and takes the one sent
+///   `LATE_APPLY_MS` later (`late:set`, then `late:applied`), like File Explorer renaming an item;
+/// - the never edit, (160, 370) 140x24, holding `NEVER_TEXT`: keeps it, whatever is sent
+///   (`never:set`), and counts how often another thread reads its text (`NEVER_READS_QUERY`);
+/// - the lines edit, (310, 370) 160x70, multi-line, empty: stores every line break sent as CR LF,
+///   as Notepad does (`lines:set`).
+unsafe fn create_set_value_fields(hwnd: HWND, instance: windows::Win32::Foundation::HMODULE) {
+    let style = WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    let late = child(hwnd, instance, w!("Edit"), w!(""), style, 10, 370, 140, 24, LATE_EDIT_ID as isize);
+    let never = child(hwnd, instance, w!("Edit"), w!(""), style, 160, 370, 140, 24, NEVER_EDIT_ID as isize);
+    set_text(never, NEVER_TEXT);
+    let lines_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
+    let lines = child(hwnd, instance, w!("Edit"), w!(""), lines_style, 310, 370, 160, 70, LINES_EDIT_ID as isize);
+    let procs = [late, never, lines].map(|edit| subclass(edit, set_value_field_subclass));
+    FIELD_PROCS.with(|fields| fields.set(procs));
+}
+
+const ES_AUTOVSCROLL: u32 = 0x40;
+const ES_WANTRETURN: u32 = 0x1000;
+
+unsafe extern "system" fn set_value_field_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let id = GetDlgCtrlID(hwnd);
+    let [late, never, lines] = FIELD_PROCS.with(|fields| fields.get());
+    let previous = match id {
+        LATE_EDIT_ID => late,
+        NEVER_EDIT_ID => never,
+        _ => lines,
+    };
+    let from_another_thread = InSendMessage().as_bool();
+    match (id, msg) {
+        (LATE_EDIT_ID, WM_SETTEXT) if from_another_thread => {
+            let sent = if lparam.0 == 0 { vec![0] } else { PCWSTR(lparam.0 as *const u16).as_wide().iter().copied().chain(Some(0)).collect() };
+            LATE_PENDING.with(|pending| *pending.borrow_mut() = Some(sent));
+            SetTimer(Some(hwnd), LATE_TIMER_ID, LATE_APPLY_MS, None);
+            record("late:set");
+            LRESULT(1)
+        }
+        (LATE_EDIT_ID, WM_TIMER) if wparam.0 == LATE_TIMER_ID => {
+            let _ = KillTimer(Some(hwnd), LATE_TIMER_ID);
+            if let Some(text) = LATE_PENDING.with(|pending| pending.borrow_mut().take()) {
+                CallWindowProcW(previous, hwnd, WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize));
+                record("late:applied");
+            }
+            LRESULT(0)
+        }
+        (NEVER_EDIT_ID, WM_SETTEXT) if from_another_thread => {
+            record("never:set");
+            LRESULT(1)
+        }
+        (NEVER_EDIT_ID, WM_GETTEXT) if from_another_thread => {
+            NEVER_READS.with(|reads| reads.set(reads.get() + 1));
+            CallWindowProcW(previous, hwnd, msg, wparam, lparam)
+        }
+        (LINES_EDIT_ID, WM_SETTEXT) if from_another_thread && lparam.0 != 0 => {
+            let sent = String::from_utf16_lossy(PCWSTR(lparam.0 as *const u16).as_wide());
+            let stored: Vec<u16> = sent.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n").encode_utf16().chain(Some(0)).collect();
+            let result = CallWindowProcW(previous, hwnd, msg, wparam, LPARAM(stored.as_ptr() as isize));
+            record("lines:set");
+            result
+        }
+        _ => CallWindowProcW(previous, hwnd, msg, wparam, lparam),
+    }
+}
 
 /// The text of the `--ui-text` Rich Edit: a code point outside the Basic Multilingual Plane (two
 /// UTF-16 units), so a cut inside a character can be told from one between characters.

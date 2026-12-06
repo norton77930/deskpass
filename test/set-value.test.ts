@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, logEvents, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
+import { connectServer, logEvents, repoRoot, textContent, unlabelledText, type FakeHandler, type Harness } from "./harness.ts";
 
 // Ticket 64: computer_set_value (seam A, the server with a scripted helper).
 
@@ -433,7 +434,7 @@ test("ticket 139: a foreground the helper gave back is foreground_restored in th
   assert.notEqual(result.isError, true);
   assert.match(text, /^Set the value of element \[1\] of tree t1-aaaaa; it reads back as sent\./);
   assert.match(text, /took the foreground during the action; it was given back to the window that had it/);
-  assert.deepEqual(result.structuredContent, { foreground_restored: true, text: textContent(result) });
+  assert.deepEqual(result.structuredContent, { foreground_restored: true, read_back_matches: true, text: textContent(result) });
   assert.equal(calls[0]?.foreground_restored, true);
   assert.equal("restore_failed" in (calls[0] ?? {}), false);
 });
@@ -445,14 +446,15 @@ test("ticket 139: a restore that failed tells the model the value was set and th
   assert.match(text, /^Set the value of element \[1\] of tree t1-aaaaa; it reads back as sent\./);
   assert.match(text, /The value change completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
   assert.doesNotMatch(text, /the foreground moved to/);
-  assert.deepEqual(result.structuredContent, { restore_failed: true, text: textContent(result) });
+  assert.deepEqual(result.structuredContent, { restore_failed: true, read_back_matches: true, text: textContent(result) });
   assert.equal(calls[0]?.restore_failed, true);
   assert.equal("foreground_restored" in (calls[0] ?? {}), false);
 });
 
 test("ticket 139: a value whose foreground nobody took has neither field", async () => {
   const { result, calls } = await setOnce({});
-  assert.equal(result.structuredContent, undefined);
+  // Set-value-trust ticket 03: the read-back is the only fact a plain value change has.
+  assert.deepEqual(result.structuredContent, { read_back_matches: true, text: textContent(result) });
   assert.equal("foreground_restored" in (calls[0] ?? {}), false);
   assert.equal("restore_failed" in (calls[0] ?? {}), false);
 });
@@ -498,16 +500,116 @@ test("ticket 149: how long a background value waited for the user is in the resu
   const { result, text, calls } = await setOnce({}, { result: { read_back: SENT, read_back_matches: true, waited_for_idle_ms: 800 } });
   assert.match(text, /^Set the value of element \[1\] of tree t1-aaaaa; it reads back as sent\. /);
   assert.match(text, /waited 800 ms \(waited_for_idle_ms\)/);
-  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 800, text: textContent(result) });
+  assert.deepEqual(result.structuredContent, { read_back_matches: true, waited_for_idle_ms: 800, text: textContent(result) });
   assert.equal(calls[0]?.waited_for_idle_ms, 800);
 });
 
 test("action-id follow-up 03: a background value that reads back differently carries that read-back in structuredContent.text", async () => {
   const { result, calls } = await setOnce({}, { result: { read_back: "Hello there", read_back_matches: false, waited_for_idle_ms: 0 } });
   assert.notEqual(result.isError, true, textContent(result));
-  assert.deepEqual(result.structuredContent, { waited_for_idle_ms: 0, text: textContent(result) });
+  assert.deepEqual(result.structuredContent, { read_back_matches: false, waited_for_idle_ms: 0, text: textContent(result) });
   assert.match(String(result.structuredContent?.text), /now reads "Hello there", not what was sent/);
   assert.equal(calls.length, 1, "the call is logged");
   assert.equal(calls[0]?.tool, "computer_set_value");
   assert.equal("text" in calls[0]!, false, "the log never records the text");
+});
+
+test("set-value-trust 03: read_back_matches is in structuredContent and the tool_call line, true when the read-back matches and false when it does not, with the text as before", async () => {
+  const matching = await setOnce({}, { result: { read_back: SENT, read_back_matches: true } });
+  assert.deepEqual(matching.result.structuredContent, { read_back_matches: true, text: textContent(matching.result) });
+  assert.match(matching.text, /it reads back as sent\./);
+  assert.equal(matching.calls[0]?.read_back_matches, true);
+
+  const different = await setOnce({}, { result: { read_back: "Hello there", read_back_matches: false } });
+  assert.notEqual(different.result.isError, true, textContent(different.result));
+  assert.deepEqual(different.result.structuredContent, { read_back_matches: false, text: textContent(different.result) });
+  assert.match(different.text, /now reads "Hello there", not what was sent/);
+  assert.notEqual(different.text.split("\n")[0], "read_back_mismatch");
+  assert.equal(different.calls[0]?.read_back_matches, false);
+  assert.equal("text" in different.calls[0]!, false, "the log never records the text");
+});
+
+test("set-value-trust 03: read_back_matches sits beside the foreground and idle-wait facts", async () => {
+  const { result, calls } = await setOnce({}, { result: { read_back: "x", read_back_matches: false, foreground_restored: true, waited_for_idle_ms: 300 } });
+  assert.deepEqual(result.structuredContent, { foreground_restored: true, read_back_matches: false, waited_for_idle_ms: 300, text: textContent(result) });
+  assert.equal(calls[0]?.read_back_matches, false);
+  assert.equal(calls[0]?.foreground_restored, true);
+});
+
+test("set-value-trust 03: a password field and a field that could not be read back carry no read_back_matches", async () => {
+  const password = await setOnce({}, { result: { password: true } }, demo, 2);
+  assert.equal(password.result.structuredContent, undefined);
+  assert.equal("read_back_matches" in (password.calls[0] ?? {}), false);
+
+  const unread = await setOnce({}, { result: {} });
+  assert.equal(unread.result.structuredContent, undefined);
+  assert.equal("read_back_matches" in (unread.calls[0] ?? {}), false);
+});
+
+test("set-value-trust ticket 08: a File Explorer item the helper could not select first is reported as not sent", async () => {
+  const refusals = [
+    { code: "input_failed", message: "The item did not show as selected, so its value was not set (it is renamed only as the only selected item). Take a screenshot before retrying." },
+    { code: "not_supported", message: "This item cannot be selected, so its value was not set (File Explorer renames the selected items, so it is renamed only as the only selected one)." },
+  ];
+  for (const error of refusals) {
+    const { result } = await setOnce({}, { error: { ...error, data: { input_sent: false } } });
+    assert.deepEqual(result.structuredContent, { sent: false, outcome: "not_performed" }, error.code);
+  }
+  // Without the helper's mark the same input_failed would say the value may have been sent.
+  const { result } = await setOnce({}, { error: refusals[0] });
+  assert.deepEqual(result.structuredContent, { sent: true, outcome: "unknown" });
+});
+
+// Set-value-trust ticket 09: a background value whose change made the app open a dialog (File Explorer's
+// "rename anyway?") times out in the helper, which names the dialog the target now has open.
+const LATE_TIMEOUT =
+  "The app did not respond to the UI Automation request within 3 seconds; it may still perform the action later. Until it does (for up to 30 seconds), Deskpass keeps giving the foreground back if the app takes it. Take a screenshot before retrying.";
+
+test("set-value-trust ticket 09: a value held up by a dialog the app opened names the dialog, says it is not known whether the value was applied and how to answer", async () => {
+  const dialog = { window_id: "4711", title: 'Rename "File"\nnow', buttons: ["&Yes", "&No\t"] };
+  const { result, text } = await setOnce({}, { error: { code: "input_failed", message: "helper text", data: { dialog, input_sent: true } } });
+  assert.equal(result.isError, true);
+  assert.equal(code(result), "input_failed", text);
+  assert.match(text, /opened a dialog \(window_id: 4711, title: "Rename \\"File\\"\\nnow", buttons: "&Yes", "&No\\t"\)/);
+  assert.match(text, /waiting for an answer there/);
+  assert.match(text, /Whether the value was applied is not known until the dialog is answered: the app may be asking before it applies it \(File Explorer does not rename until its dialog is answered\)/);
+  assert.match(text, /computer_activate_window \(window_id 4711\) first[^.]*then take a screenshot of it and answer it with a foreground click or key/i);
+  assert.match(text, /Deskpass does not answer it/);
+  assert.ok(!text.includes("helper text"), text);
+  assert.ok(!text.includes('"File"\n'), text);
+  assert.ok(!text.includes(SENT), text);
+  assert.deepEqual(result.structuredContent, { dialog, sent: true, outcome: "unknown" });
+});
+
+test("set-value-trust ticket 10: the dialog result and the skill say to bring the dialog to the front with computer_activate_window before the foreground click", async () => {
+  const dialog = { window_id: "4711", title: "Rename", buttons: ["&Yes", "&No"] };
+  const { text } = await setOnce({}, { error: { code: "input_failed", message: "helper text", data: { dialog, input_sent: true } } });
+  assert.match(text, /bring the dialog to the front with computer_activate_window \(window_id 4711\) first, as another window may lie over it/);
+  assert.match(text, /then take a screenshot of it and answer it with a foreground click or key \(delivery_mode: "foreground"\)/);
+  assert.ok(text.indexOf("computer_activate_window") < text.indexOf("foreground click"), text);
+  const errors = await readFile(join(repoRoot(), "skills", "deskpass", "references", "errors.md"), "utf8");
+  const next = /\nNext:[^\n]*the dialog's `window_id`[^\n]*/.exec(errors)?.[0] ?? "";
+  assert.match(next, /`computer_activate_window` on the dialog's `window_id` first/, next);
+  assert.ok(next.indexOf("computer_activate_window") < next.indexOf("foreground click"), next);
+});
+
+test("set-value-trust ticket 10: the skill's error reference says whether the value was applied in the words of the result", async () => {
+  const dialog = { window_id: "4711", title: "Rename", buttons: ["&Yes", "&No"] };
+  const { text } = await setOnce({}, { error: { code: "input_failed", message: "helper text", data: { dialog, input_sent: true } } });
+  const sentence = /Whether the value was applied[^.]*\./.exec(text)?.[0];
+  assert.ok(sentence, text);
+  const errors = await readFile(join(repoRoot(), "skills", "deskpass", "references", "errors.md"), "utf8");
+  assert.ok(errors.includes(sentence), `the error reference does not say: ${sentence}`);
+  // Not known until the dialog is answered: the reference does not settle it either way.
+  assert.doesNotMatch(errors, /not renamed yet|value was not applied|not applied yet/);
+});
+
+test("set-value-trust ticket 09: a set_value timeout without a dialog keeps today's text and labels", async () => {
+  const { result, text } = await setOnce({}, { error: { code: "input_failed", message: LATE_TIMEOUT } });
+  assert.equal(text, `input_failed\n${LATE_TIMEOUT}`);
+  assert.deepEqual(result.structuredContent, { sent: true, outcome: "unknown" });
+  // A dialog the helper could not name (no window_id) is no dialog either.
+  const unnamed = await setOnce({}, { error: { code: "input_failed", message: LATE_TIMEOUT, data: { dialog: { title: "x" }, input_sent: true } } });
+  assert.equal(unnamed.text, `input_failed\n${LATE_TIMEOUT}`);
+  assert.deepEqual(unnamed.result.structuredContent, { sent: true, outcome: "unknown" });
 });

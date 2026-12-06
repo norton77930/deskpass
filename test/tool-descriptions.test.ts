@@ -103,6 +103,32 @@ test("ticket 147: a foreground-only tool says its default and that background is
   }
 });
 
+test("set-value-trust ticket 06: computer_set_value and computer_batch describe the brief read-back wait, read_back_matches and the batch stop", async () => {
+  const tools = await listed();
+  const setValue = describe(tools.find((tool) => tool.name === "computer_set_value"));
+  assert.match(setValue, /read again briefly/);
+  assert.match(setValue, /read_back_matches \(true or false; absent for a password field/);
+  assert.match(setValue, /success with a warning, not an error, when the tool is called alone/);
+  assert.match(setValue, /computer_batch the step fails with read_back_mismatch and the batch stops/);
+  const batch = describe(tools.find((tool) => tool.name === "computer_batch"));
+  assert.match(batch, /set_value step whose field still reads differently after a brief re-read also fails, with read_back_mismatch \(sent: true, outcome: unknown\)/);
+  assert.match(batch, /later steps are not run/);
+  // Only a batch step has the code; no other tool names it.
+  const naming = tools.filter((tool) => /read_back_mismatch/.test(tool.description ?? "")).map((tool) => tool.name);
+  assert.deepEqual(naming.sort(), ["computer_batch", "computer_set_value"]);
+  // The fields exist in the server's source: the description cannot name what the server no longer returns.
+  const server = await readFile(new URL("../src/server.ts", import.meta.url), "utf8");
+  assert.match(server, /read_back_matches: matches/);
+  assert.match(server, /const READ_BACK_MISMATCH = "read_back_mismatch"/);
+});
+
+test("set-value-trust ticket 08: computer_set_value says a File Explorer rename needs no select and changes the user's selection", async () => {
+  const tools = await listed();
+  const setValue = describe(tools.find((tool) => tool.name === "computer_set_value"));
+  assert.match(setValue, /rename a file in File Explorer[^.]*no select is needed first/);
+  assert.match(setValue, /only selected one before writing, which changes the user's selection in that window/);
+});
+
 test("ticket 147: computer_batch says each step takes its tool's delivery_mode and a refused step stops the batch", async () => {
   const tools = await listed();
   const text = describe(tools.find((tool) => tool.name === "computer_batch"));

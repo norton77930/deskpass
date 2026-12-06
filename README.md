@@ -55,13 +55,13 @@ tools.
 2. Check it against the SHA-256 in the release notes:
 
    ```powershell
-   Get-FileHash .\deskpass-0.3.1.zip -Algorithm SHA256
+   Get-FileHash .\deskpass-0.4.0.zip -Algorithm SHA256
    ```
 
    Releases are built by the [Release workflow](.github/workflows/release.yml)
    from the tagged source, with a signed build provenance. With the
    [GitHub CLI](https://cli.github.com/) you can check that the zip is the one it
-   built: `gh attestation verify deskpass-0.3.1.zip --repo norton77930/deskpass`.
+   built: `gh attestation verify deskpass-0.4.0.zip --repo norton77930/deskpass`.
 
 3. Extract the zip, open PowerShell in the extracted folder and run:
 

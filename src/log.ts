@@ -54,6 +54,8 @@ export interface ToolCallEvent {
   waited_for_idle_ms?: number;
   /** Ticket 149: that wait reached its 3 s cap and the action went ahead anyway; absent otherwise. */
   idle_wait_capped?: true;
+  /** Set-value-trust ticket 03: whether a set_value's field read back as sent; absent for a password field, a field that could not be read back, and other steps. */
+  read_back_matches?: boolean;
   duration_ms: number;
 }
 

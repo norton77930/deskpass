@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { connectServer, repoRoot, type FakeHandler, type HarnessOptions } from "./harness.ts";
+import { connectServer, logEvents, repoRoot, type FakeHandler, type HarnessOptions } from "./harness.ts";
 
 // Ticket 76: computer_batch runs steps in order through the same step runner as the single tools
 // (seam A: the MCP client, the server, and a scripted helper).
@@ -771,6 +771,106 @@ test("ticket 153: a batch step refused with background_unavailable carries that 
     assert.deepEqual((result as { structuredContent?: unknown }).structuredContent, {
       steps: [{ step: 2, action: "press_key", code: "background_unavailable", reason: "tool_needs_foreground", recommended: "foreground", sent: false, outcome: "not_performed" }],
     });
+  } finally {
+    await harness.close();
+  }
+});
+
+// Set-value-trust ticket 03: a set_value step whose field still reads differently is a failed step.
+const SET = { action: "set_value", window_id: "5", element_index: 1, value: "S3cret-7781" };
+const TREE: [string, Record<string, unknown>][] = [["computer_get_ui_tree", { window_id: "5" }]];
+
+test("a set_value step that reads back differently stops the batch: read_back_mismatch, sent true, outcome unknown, quoting the read-back, and the later steps are not sent", async () => {
+  const { harness, result, lines } = await runBatch(
+    { elicitation: "form", script: { handlers: { get_window: windows(8), get_ui_tree: [treeOf("t1")], set_value: [{ result: { read_back: 'Line "one"\nline two', read_back_matches: false } }] } } },
+    [{ action: "type_text", window_id: "5", text: "hi" }, SET, { action: "type_text", window_id: "5", text: "more" }, { action: "press_key", window_id: "5", key: "Return" }],
+    TREE,
+  );
+  try {
+    assert.equal(result.isError, true);
+    assert.deepEqual(lines.slice(0, 3), ["read_back_mismatch", "stopped at step 2 of 4: read_back_mismatch", "[1] type_text: ok Typed text into the target window."]);
+    assert.match(lines[3] ?? "", /^\[2\] set_value: read_back_mismatch \(sent: true, outcome: unknown\) /);
+    assert.match(lines[3] ?? "", /now reads "Line \\"one\\"\\nline two"/);
+    assert.match(lines[3] ?? "", /look at the window/i);
+    assert.ok(!lines.join("\n").includes(SET.value), "the value sent is never quoted");
+    assert.deepEqual(lines.slice(4), ["[3] type_text: not run", "[4] press_key: not run"]);
+    assert.deepEqual(result.structuredContent, { steps: [{ step: 2, action: "set_value", code: "read_back_mismatch", sent: true, outcome: "unknown" }] });
+    const sent = methodsOf(await harness.requests()).filter((method) => ["type_text", "press_key", "set_value"].includes(method));
+    assert.deepEqual(sent, ["type_text", "set_value"]);
+    const step = (await logEvents(harness, "tool_call")).find((event) => event.step === 2);
+    assert.equal(step?.result, "read_back_mismatch");
+    assert.equal(step?.outcome, "unknown");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("a set_value step that reads back as sent behaves as before: the batch goes on", async () => {
+  const { harness, result, lines } = await runBatch(
+    { elicitation: "form", script: { handlers: { get_window: windows(8), get_ui_tree: [treeOf("t1")], set_value: [{ result: { read_back: SET.value, read_back_matches: true } }] } } },
+    [SET, { action: "type_text", window_id: "5", text: "more" }],
+    TREE,
+  );
+  try {
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(lines, ["completed 2 of 2 steps", "[1] set_value: ok Set the value of element [1] of tree t1; it reads back as sent.", "[2] type_text: ok Typed text into the target window."]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("a set_value step on a password field or one that could not be read back is not a mismatch: the batch goes on", async () => {
+  for (const answer of [{ password: true }, {}]) {
+    const { harness, result, lines } = await runBatch(
+      { elicitation: "form", script: { handlers: { get_window: windows(8), get_ui_tree: [treeOf("t1")], set_value: [{ result: answer }] } } },
+      [SET, { action: "type_text", window_id: "5", text: "more" }],
+      TREE,
+    );
+    try {
+      assert.equal(result.isError, undefined, lines.join("\n"));
+      assert.equal(lines[0], "completed 2 of 2 steps");
+    } finally {
+      await harness.close();
+    }
+  }
+});
+
+test("a set_value mismatch step keeps the foreground notice of the action: restore_failed in its line, structuredContent and log", async () => {
+  const answer = {
+    read_back: "Hello",
+    read_back_matches: false,
+    foreground_changed: { foreground: { window_id: "42", title: "Demo", app: demo.app, app_name: "Demo" }, target_closed: false },
+    restore_failed: true,
+  };
+  const { harness, result, lines } = await runBatch(
+    { elicitation: "form", script: { handlers: { get_window: windows(8), get_ui_tree: [treeOf("t1")], set_value: [{ result: answer }] } } },
+    [SET, { action: "type_text", window_id: "5", text: "more" }],
+    TREE,
+  );
+  try {
+    assert.equal(result.isError, true);
+    assert.match(lines[2] ?? "", /^\[1\] set_value: read_back_mismatch \(sent: true, outcome: unknown\) The value was sent, but the field now reads "Hello", not what was sent/);
+    assert.match(lines[2] ?? "", /The value change completed, but the target app took the foreground from the user's window and it could not be given back \(the foreground is now window_id 42\)\. Do not repeat the action\./);
+    assert.equal(lines[3], "[2] type_text: not run");
+    assert.deepEqual(result.structuredContent, { steps: [{ step: 1, action: "set_value", code: "read_back_mismatch", restore_failed: true, sent: true, outcome: "unknown" }] });
+    const step = (await logEvents(harness, "tool_call")).find((event) => event.step === 1);
+    assert.equal(step?.restore_failed, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("a set_value mismatch step keeps foreground_restored too", async () => {
+  const { harness, result, lines } = await runBatch(
+    { elicitation: "form", script: { handlers: { get_window: windows(8), get_ui_tree: [treeOf("t1")], set_value: [{ result: { read_back: "Hello", read_back_matches: false, foreground_restored: true } }] } } },
+    [SET],
+    TREE,
+  );
+  try {
+    assert.match(lines[2] ?? "", /read_back_mismatch \(sent: true, outcome: unknown\) .*took the foreground during the action; it was given back to the window that had it\./);
+    assert.deepEqual(result.structuredContent, { steps: [{ step: 1, action: "set_value", code: "read_back_mismatch", foreground_restored: true, sent: true, outcome: "unknown" }] });
+    const step = (await logEvents(harness, "tool_call")).find((event) => event.step === 1);
+    assert.equal(step?.foreground_restored, true);
   } finally {
     await harness.close();
   }

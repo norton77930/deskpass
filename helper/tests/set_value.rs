@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, SendMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, PostMessageW, SendMessageW, WM_APP, WM_COMMAND};
 
 #[path = "interactive_lock.rs"]
 mod interactive_lock;
@@ -192,6 +192,8 @@ fn a_set_value_on_a_hung_app_is_input_failed_after_three_seconds_and_nothing_fol
     assert_eq!(hung["error"]["code"], "input_failed", "{hung}");
     let message = hung["error"]["message"].as_str().unwrap_or("");
     assert!(message.contains("within 3 seconds") && message.contains("may still perform the action later"), "{message}");
+    // Set-value-trust ticket 10: a foreground write has no foreground watch, so nothing is given back.
+    assert!(!message.contains("giving the foreground back"), "a foreground timeout promises a give-back it does not make: {message}");
     assert!(waited >= Duration::from_millis(2900) && waited < Duration::from_millis(4500), "answered after {waited:?}");
 
     while started.elapsed() < hang + Duration::from_millis(700) {
@@ -207,6 +209,59 @@ fn a_set_value_on_a_hung_app_is_input_failed_after_three_seconds_and_nothing_fol
     let set = set_value(&mut helper, &window_id, &after, edit, "after the hang");
     assert_eq!(set["ok"], true, "{set}");
     assert_eq!(set["result"]["read_back"], "after the hang", "{set}");
+}
+
+/// Set-value-trust ticket 09: a background value whose change makes the app open a modal dialog
+/// inside the call (the fixture's `--dialog-on-change`, as File Explorer's rename asks about a name
+/// that exists): after the 3 seconds the answer is still `input_failed` with the input sent, and its
+/// data names the dialog, read with Win32 only: the window id `list_windows` shows as the fixture's
+/// own, its title and its buttons. The dialog is left open by the helper and closed by the test.
+#[test]
+fn a_background_value_that_opens_a_dialog_names_the_dialog() {
+    if !interactive_desktop() {
+        eprintln!("SKIP interactive: no desktop");
+        return;
+    }
+    let _interactive = interactive_lock::acquire();
+    let _fixture = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).args(["--ui-controls", "--dialog-on-change"]).spawn().expect("fixture"));
+    let mut helper = Helper::spawn();
+    let window_id = wait_for_fixture(&mut helper);
+    let tree = read_tree(&mut helper, &window_id);
+    let edit = index_of(&tree, main_edit);
+
+    let secret = "Name-0909";
+    let started = Instant::now();
+    let set = helper.request(
+        "set_value",
+        json!({ "window_id": window_id, "tree_id": tree["tree_id"], "index": edit, "value": secret, "delivery_mode": "background" }),
+    );
+    let waited = started.elapsed();
+    // Closed whatever the answer was, before any assertion can fail.
+    let dialog = owned_dialog(&mut helper, &window_id);
+    // Read while the dialog is still open.
+    let held = title(&mut helper, &window_id);
+    if let Some(dialog) = &dialog {
+        unsafe { PostMessageW(Some(hwnd_of(dialog)), WM_COMMAND, WPARAM(2), LPARAM(0)) }.expect("close the dialog");
+    }
+    let dialog = dialog.expect("the fixture opened no dialog");
+    // This app applied the value before it asked, which is why the text does not say it was not applied.
+    assert!(held.contains(&format!("edit={secret}")), "the edit does not hold the value while the dialog is open: {held}");
+    assert_eq!(set["error"]["code"], "input_failed", "{set}");
+    assert!(waited >= Duration::from_millis(2900) && waited < Duration::from_millis(5000), "answered after {waited:?}");
+    let data = &set["error"]["data"];
+    assert_eq!(data["input_sent"], true, "{set}");
+    assert_eq!(data["dialog"]["window_id"], dialog.as_str(), "{set}");
+    assert!(data["dialog"]["title"].as_str().is_some_and(|title| title.starts_with("CUMCP_DIALOG")), "{set}");
+    assert_eq!(data["dialog"]["buttons"], json!(["OK"]), "{set}");
+    assert!(!set.to_string().contains(secret), "the answer carries the value: {set}");
+    let shown = title(&mut helper, &window_id);
+    assert!(shown.contains("dialog:closed"), "the dialog did not close: {shown}");
+}
+
+/// The window `list_windows` shows as owned by `window_id`, when there is one.
+fn owned_dialog(helper: &mut Helper, window_id: &str) -> Option<String> {
+    let listed = helper.request("list_windows", json!({}));
+    listed["result"]["windows"].as_array()?.iter().find(|window| window["owner_window_id"] == window_id).map(|window| window["window_id"].as_str().unwrap_or("").to_string())
 }
 
 /// Ticket 70: Esc while the app holds up the value on its way in (SetValue has been called and
@@ -250,6 +305,159 @@ fn a_stop_while_the_value_goes_in_says_it_was_set() {
     let resumed = helper.request("resume", json!({}));
     assert_eq!(resumed["ok"], true, "{resumed}");
     assert_eq!(find(&read_tree(&mut helper, &window_id), main_edit)["value"], "set before the stop");
+}
+
+/// The fixture's `NEVER_READS_QUERY` (`--set-value-fields`): how many times another thread read the
+/// never edit's text so far.
+const NEVER_READS_QUERY: u32 = WM_APP + 6;
+
+/// `set_value`'s read-back wait (set-value-trust ticket 02, `SET_VALUE_READ_BACK_WAIT`).
+const READ_BACK_WAIT: Duration = Duration::from_millis(300);
+
+/// Set-value-trust ticket 02: a field that takes the value a little after SetValue returned (the
+/// fixture's late edit, 150 ms later) reads back as sent: the read-back waits for it.
+#[test]
+fn a_value_taken_late_reads_back_as_sent() {
+    if !interactive_desktop() {
+        eprintln!("SKIP interactive: no desktop");
+        return;
+    }
+    let _interactive = interactive_lock::acquire();
+    let _fixture = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).arg("--set-value-fields").spawn().expect("fixture"));
+    let mut helper = Helper::spawn();
+    let window_id = wait_for_fixture(&mut helper);
+    let tree = read_tree(&mut helper, &window_id);
+    let late = index_of(&tree, late_edit);
+
+    let set = set_value(&mut helper, &window_id, &tree, late, "Report 2026");
+    assert_eq!(set["ok"], true, "{set}");
+    assert_eq!(set["result"]["read_back"], "Report 2026", "{set}");
+    assert_eq!(set["result"]["read_back_matches"], true, "{set}");
+    let shown = title(&mut helper, &window_id);
+    assert!(shown.contains("late:set,late:applied"), "the late edit did not take the value late: {shown}");
+}
+
+/// Set-value-trust ticket 02: a field that never takes the value (the fixture's never edit keeps
+/// "Old name") reads back as it is once the wait is over, as a mismatch, and the call is not much
+/// longer than the wait.
+#[test]
+fn a_value_never_taken_is_a_mismatch_once_the_wait_is_over() {
+    if !interactive_desktop() {
+        eprintln!("SKIP interactive: no desktop");
+        return;
+    }
+    let _interactive = interactive_lock::acquire();
+    let _fixture = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).arg("--set-value-fields").spawn().expect("fixture"));
+    let mut helper = Helper::spawn();
+    let window_id = wait_for_fixture(&mut helper);
+    let tree = read_tree(&mut helper, &window_id);
+    let never = index_of(&tree, never_edit);
+
+    let hwnd = hwnd_of(&window_id);
+
+    // Timed from when the value reached the field: the time a request takes before that (finding
+    // the element, the checks ahead of SetValue) varies with the machine and is not the wait's.
+    let setting = helper.send("set_value", json!({ "window_id": window_id, "tree_id": tree["tree_id"], "index": never, "value": "New name" }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !window_title(hwnd).contains("never:set") {
+        assert!(Instant::now() < deadline, "the value did not reach the never edit: {}", window_title(hwnd));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let reached = Instant::now();
+    let set = helper.response(setting);
+    let took = reached.elapsed();
+    assert_eq!(set["ok"], true, "{set}");
+    assert_eq!(set["result"]["read_back"], "Old name", "{set}");
+    assert_eq!(set["result"]["read_back_matches"], false, "{set}");
+    // The wait (less the few milliseconds the title took to show the value arrived), plus the
+    // answer's way back on a loaded machine.
+    assert!(took >= READ_BACK_WAIT - Duration::from_millis(50) && took < READ_BACK_WAIT + Duration::from_millis(400), "answered {took:?} after the value reached the field");
+}
+
+/// Set-value-trust ticket 01: a multi-line edit that stores every line break sent as CR LF (the
+/// fixture's lines edit, as Notepad does) reads back as sent; `read_back` shows what it holds.
+#[test]
+fn line_breaks_stored_as_cr_lf_read_back_as_sent() {
+    if !interactive_desktop() {
+        eprintln!("SKIP interactive: no desktop");
+        return;
+    }
+    let _interactive = interactive_lock::acquire();
+    let _fixture = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).arg("--set-value-fields").spawn().expect("fixture"));
+    let mut helper = Helper::spawn();
+    let window_id = wait_for_fixture(&mut helper);
+    let tree = read_tree(&mut helper, &window_id);
+    let lines = find(&tree, lines_edit);
+    assert!(has(lines, "actions", "set_value"), "the tree does not offer set_value on a multi-line edit: {lines}");
+    let lines = lines["index"].as_u64().expect("index");
+
+    let set = set_value(&mut helper, &window_id, &tree, lines, "first line\nsecond line\nthird");
+    assert_eq!(set["ok"], true, "{set}");
+    assert_eq!(set["result"]["read_back"], "first line\r\nsecond line\r\nthird", "{set}");
+    assert_eq!(set["result"]["read_back_matches"], true, "{set}");
+    assert!(title(&mut helper, &window_id).contains("lines:set"), "the lines edit did not get the value");
+}
+
+/// Set-value-trust ticket 02: Esc while the read-back waits for a value the field never takes: the
+/// value was sent, so the answer is the text for a stop after the action, and the wait ends (the
+/// field is no longer read).
+#[test]
+fn a_stop_during_the_read_back_wait_says_the_value_was_sent() {
+    if !interactive_desktop() {
+        eprintln!("SKIP interactive: no desktop");
+        return;
+    }
+    let _interactive = interactive_lock::acquire();
+    let _fixture = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_fixture-window")).arg("--set-value-fields").spawn().expect("fixture"));
+    let mut helper = Helper::spawn();
+    let window_id = wait_for_fixture(&mut helper);
+    let hwnd = hwnd_of(&window_id);
+    let tree = read_tree(&mut helper, &window_id);
+    let never = index_of(&tree, never_edit);
+
+    let setting = helper.send("set_value", json!({ "window_id": window_id, "tree_id": tree["tree_id"], "index": never, "value": "New name" }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !window_title(hwnd).contains("never:set") {
+        assert!(Instant::now() < deadline, "the value did not reach the never edit: {}", window_title(hwnd));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The read-back is waiting once it has read the field twice since the value went in.
+    let set_at = never_reads(hwnd);
+    while never_reads(hwnd) < set_at + 2 {
+        assert!(Instant::now() < deadline, "the read-back did not read the field again: {} reads since the value went in", never_reads(hwnd) - set_at);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stop = helper.send("debug_stop", json!({}));
+    let stopped = helper.response(setting);
+    assert_eq!(stopped["error"]["code"], "interrupted", "{stopped}");
+    let message = stopped["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("after the action was taken") && message.contains("Do not repeat the action"), "{message}");
+    assert_eq!(helper.response(stop)["ok"], true);
+
+    // The wait ended with the stop: the field is not read again until its wait would have ended.
+    std::thread::sleep(Duration::from_millis(60));
+    let reads = never_reads(hwnd);
+    std::thread::sleep(READ_BACK_WAIT + Duration::from_millis(100));
+    assert_eq!(never_reads(hwnd), reads, "the read-back went on reading after the stop");
+    let resumed = helper.request("resume", json!({}));
+    assert_eq!(resumed["ok"], true, "{resumed}");
+}
+
+fn never_reads(hwnd: HWND) -> isize {
+    unsafe { SendMessageW(hwnd, NEVER_READS_QUERY, Some(WPARAM(0)), Some(LPARAM(0))) }.0
+}
+
+/// The `--set-value-fields` edits, by where the fixture puts them.
+fn late_edit(element: &Value) -> bool {
+    element["role"] == "edit" && element["bounds"]["x"] == 10 && element["bounds"]["y"] == 370
+}
+
+fn never_edit(element: &Value) -> bool {
+    element["role"] == "edit" && element["bounds"]["x"] == 160 && element["bounds"]["y"] == 370
+}
+
+fn lines_edit(element: &Value) -> bool {
+    element["bounds"]["x"] == 310 && element["bounds"]["y"] == 370
 }
 
 /// The fixture's title, read directly so it works while the helper is busy.

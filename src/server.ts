@@ -310,9 +310,12 @@ const SET_VALUE = {
   description:
     "Replace the whole text of a field, an element of the window's UI tree (element_index from computer_get_ui_tree or computer_screenshot with include_ui_tree), " +
     "through UI Automation instead of the keyboard: long or non-ASCII text goes in at once, unaffected by typing speed or the input method. " +
-    "Uses the app's approval. The value is read back afterwards. A password field is refused with password_field: ask the user to type it. " +
+    "Uses the app's approval. The value is read back afterwards; when it first differs, the field is read again briefly before the result is decided, so an app that applies the value a moment late still reads as sent. " +
+    "The result's structuredContent has read_back_matches (true or false; absent for a password field and for a field that could not be read back). A read-back that still differs is a success with a warning, not an error, when the tool is called alone; in a computer_batch the step fails with read_back_mismatch and the batch stops. " +
+    "A password field is refused with password_field: ask the user to type it. " +
     "An element without a value is not_supported: click it and use computer_type_text instead. " +
     "A read-only or disabled field is not_supported as well: it does not take a value. " +
+    "To rename a file in File Explorer (or in a file dialog's list), set the value of its list item; no select is needed first: Deskpass makes that item the only selected one before writing, which changes the user's selection in that window, and writes nothing if it cannot. " +
     backgroundUsage("minimized", false) +
     OUTCOME_USAGE + ACTION_ID_USAGE,
   inputSchema: {
@@ -688,6 +691,7 @@ const BATCH = {
     "in an element_action step the element's action goes in element_action. Every step passes the same checks as the tool called alone, approval included. " +
     "A step takes the delivery_mode of its tool with the same default (click, scroll, element_action and set_value background, the others foreground); a step refused with background_unavailable stops the batch like any failed step, so redo that action alone with delivery_mode: \"foreground\" as the tool descriptions say. " +
     "The batch stops at the first step that fails; the result has one line per step, then the images of its screenshot and zoom steps. " +
+    "A set_value step whose field still reads differently after a brief re-read also fails, with read_back_mismatch (sent: true, outcome: unknown), and the later steps are not run: look at the window, then send only what is missing. " +
     "Coordinates and element_index without screenshot_id or tree_id refer to the window's latest screenshot and UI tree taken before the batch, not ones a step of it takes. " +
     `At most ${BATCH_MAX_STEPS} steps and ${BATCH_TIME_LIMIT_MS / 1000} seconds; launch_app cannot be a step.` +
     " When the batch fails, the failed step's line has its sent and outcome, as (sent: ..., outcome: ...), and so does structuredContent.steps: not_performed (nothing of that step was sent), partial or unknown (look at the window before acting again)." +
@@ -988,7 +992,8 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
     const code = result === undefined || result.ok ? "ok" : result.code;
     const outcome = result !== undefined && !result.ok && (step !== null || isLabelled(tool)) ? outcomeOf(result) : undefined;
     const reason = result !== undefined && !result.ok && result.code === BACKGROUND_UNAVAILABLE ? result.data?.reason : undefined;
-    const restore = result !== undefined && result.ok ? result.structuredContent : undefined;
+    // Set-value-trust ticket 03: a batch set_value step that failed on its read-back keeps its foreground facts in `data`.
+    const restore = result === undefined ? undefined : result.ok ? result.structuredContent : result.code === READ_BACK_MISMATCH ? result.data : undefined;
     const waited = restore?.waited_for_idle_ms;
     return log.record({
       event: "tool_call",
@@ -1003,6 +1008,7 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
       ...(typeof reason === "string" ? { reason } : {}),
       ...(restore?.foreground_restored === true ? { foreground_restored: true as const } : {}),
       ...(restore?.restore_failed === true ? { restore_failed: true as const } : {}),
+      ...(typeof restore?.read_back_matches === "boolean" ? { read_back_matches: restore.read_back_matches } : {}),
       ...(typeof waited === "number" ? { waited_for_idle_ms: waited } : {}),
       ...(restore?.idle_wait_capped === true ? { idle_wait_capped: true as const } : {}),
       duration_ms: Math.round(performance.now() - started),
@@ -1123,7 +1129,9 @@ export function createServer(options: ServerOptions = {}): ComputerUseApp {
       const started = performance.now();
       const reached = betweenSteps(ctx, index, planned.length, deadline) ?? (await runChecked(step, planned[index], ctx));
       // A cancel after steps already ran: "nothing was sent or changed" holds for this step only.
-      const result = index > 0 && !reached.ok && reached.code === CANCELLED_BEFORE_DISPATCH ? { ...reached, message: batchCancelledMessage(index, planned.length) } : reached;
+      const cancelled = index > 0 && !reached.ok && reached.code === CANCELLED_BEFORE_DISPATCH ? { ...reached, message: batchCancelledMessage(index, planned.length) } : reached;
+      // Set-value-trust ticket 03: a set_value step whose field still reads differently failed; alone it stays a success with a warning.
+      const result = readBackMismatch(planned[index].action, cancelled) ?? cancelled;
       run.steps[index] = { action: planned[index].action, result };
       await logCall(`${TOOL_PREFIX}${planned[index].action}`, index + 1, ctx.app, planned[index].params, result, started, ctx.delivery);
       if (!result.ok) break;
@@ -1544,6 +1552,36 @@ function batchSent(outcome: StepFailure | BatchRun): boolean {
   return outcomeOf(failed) !== "not_performed" || outcome.steps.slice(0, failedAt).some((step) => INPUT_METHOD[step.action] !== undefined);
 }
 
+/** Set-value-trust ticket 03: the code of a batch `set_value` step whose field did not read back as sent. Only a batch step has it; a single call is a success with a warning. */
+const READ_BACK_MISMATCH = "read_back_mismatch";
+
+/**
+ * Set-value-trust ticket 03: a batch step that is a `set_value` whose success says the field reads
+ * differently (`structuredContent.read_back_matches` false) is a failure that stops the batch: the
+ * value was sent (`sent: true`, so outcome unknown) and the later steps would act on a field that
+ * does not hold what the model meant. The message quotes the read-back as the single tool's text
+ * does (escaped and cut: `data.read_back`), never the value sent.
+ */
+function readBackMismatch(action: string, result: StepResult): StepFailure | undefined {
+  if (action !== "set_value" || !result.ok || result.structuredContent?.read_back_matches !== false) return undefined;
+  const quoted = typeof result.data?.read_back === "string" ? result.data.read_back : "";
+  // The step's foreground facts and notices are kept: a restore_failed one says the user's window was taken.
+  const notices = Array.isArray(result.data?.notices) ? (result.data.notices as string[]) : [];
+  const facts = Object.fromEntries(["foreground_restored", "restore_failed"].filter((name) => result.structuredContent?.[name] === true).map((name) => [name, true]));
+  return {
+    ...refuse(
+      READ_BACK_MISMATCH,
+      [
+        `The value was sent, but the field now reads "${quoted}", not what was sent: the app may have formatted or ignored it. ` +
+          "Look at the window (take a screenshot) before acting again; the steps after this one were not run.",
+        ...notices,
+      ].join(" "),
+    ),
+    sent: true,
+    ...(Object.keys(facts).length === 0 ? {} : { data: facts }),
+  };
+}
+
 /** What the steps work on: the server's state for the whole session. */
 interface StepDeps {
   mcp: Server;
@@ -1900,8 +1938,55 @@ function failureOf(error: unknown): Refusal {
     const data = backgroundUnavailableData(error.data);
     return data === undefined ? refuse(error.code, error.message) : { ...refuse(error.code, error.message), data };
   }
-  if (error instanceof ToolFailure) return refuse(error.code, failureMessage(error));
+  if (error instanceof ToolFailure) {
+    // Set-value-trust ticket 09: a value held up by a dialog the app opened names the dialog, in the text and as structured data.
+    const dialog = error.code === "input_failed" ? waitingDialog(error.data) : undefined;
+    if (dialog !== undefined) return { ...refuse(error.code, waitingDialogMessage(dialog)), data: { dialog } };
+    return refuse(error.code, failureMessage(error));
+  }
   return refuse("internal", error instanceof Error ? error.message : "Internal error.");
+}
+
+/** Set-value-trust ticket 09: the dialog a helper failure's `data.dialog` names, as the model reads it. */
+interface WaitingDialog {
+  window_id: string;
+  title: string;
+  buttons: string[];
+}
+
+/** The most button texts of a waiting dialog the server passes on (the helper sends at most as many). */
+const WAITING_DIALOG_BUTTONS = 8;
+
+/**
+ * Set-value-trust ticket 09: the helper's `data.dialog` of a background set_value that timed out while
+ * the app waited on a dialog it opened, when it names one (a non-empty `window_id`); otherwise undefined,
+ * and the failure reads as any other. Only the three facts are kept, never the helper's other data.
+ */
+function waitingDialog(data: Record<string, unknown> | undefined): WaitingDialog | undefined {
+  const dialog = data?.dialog as Record<string, unknown> | undefined;
+  if (typeof dialog !== "object" || dialog === null || typeof dialog.window_id !== "string" || dialog.window_id.length === 0) return undefined;
+  const buttons = Array.isArray(dialog.buttons) ? dialog.buttons.filter((button): button is string => typeof button === "string").slice(0, WAITING_DIALOG_BUTTONS) : [];
+  return { window_id: dialog.window_id, title: typeof dialog.title === "string" ? dialog.title : "", buttons };
+}
+
+/**
+ * Set-value-trust ticket 09: the model-facing text of a value held up by a dialog (`waitingDialog`). The app
+ * may not answer UI Automation while the dialog is open (File Explorer does not), so the dialog is answered
+ * with foreground input after a screenshot; Deskpass never answers it. Ticket 10: the dialog is brought to
+ * the front with computer_activate_window first, since another window may lie over it (in a background
+ * write the dialog opens behind the window the user has in front), and a foreground click there would be
+ * refused as covered. The dialog's texts are the app's own.
+ */
+function waitingDialogMessage(dialog: WaitingDialog): string {
+  const buttons = dialog.buttons.length === 0 ? "none that could be read" : dialog.buttons.map((button) => `"${escapeAppText(button)}"`).join(", ");
+  const windowId = escapeAppText(dialog.window_id);
+  return [
+    `The app opened a dialog (window_id: ${windowId}, title: "${escapeAppText(dialog.title)}", buttons: ${buttons}) during the value change and is waiting for an answer there.`,
+    "Whether the value was applied is not known until the dialog is answered: the app may be asking before it applies it (File Explorer does not rename until its dialog is answered).",
+    "While the dialog is open the app may not answer UI Automation, so the dialog's UI tree and background clicks may not work:",
+    `bring the dialog to the front with computer_activate_window (window_id ${windowId}) first, as another window may lie over it,`,
+    `then take a screenshot of it and answer it with a foreground click or key (delivery_mode: "foreground"). Deskpass does not answer it.`,
+  ].join(" ");
 }
 
 function earlyClickRejection(screenshots: ScreenshotView, trees: TreeView, instance: number | undefined, args: Record<string, unknown>) {
@@ -2091,9 +2176,11 @@ const SET_VALUE_MAX_CHARS = 100_000;
 
 /**
  * Ticket 64: `computer_set_value` replaces the text of element `element_index` through UI
- * Automation, with the same approval, overlay and activation as a click by element. The value
- * the model sent appears in no result or error: a password field's must not, and the helper does
- * not read a password field back. Any other field is read back: a different text still succeeds
+ * Automation, with the same approval, overlay and activation as a click by element. No result or
+ * error repeats the value the model sent: a password field's must not, and the helper does not read
+ * a password field back. Text the app shows can still carry it: the read-back of any other field,
+ * and the title or button texts of a dialog the app opened in the write (`waitingDialog`), which are
+ * passed on as the app wrote them. Any other field is read back: a different text still succeeds
  * (the app may have formatted or ignored it), quoting what the field holds, escaped and cut as a
  * tree shows a value, and asks for a screenshot.
  * Ticket 139: delivered as `delivery` says (background by default), as for computer_element_action
@@ -2113,20 +2200,27 @@ async function setValue(mcp: Server, helper: HelperPort, trees: TreeView, approv
     } | null;
     const element = `element [${index}] of tree ${treeId}`;
     let done: string;
+    // Set-value-trust ticket 03: whether the field reads back as sent, for a field that was read back; absent for a password field and one that could not be read.
+    let matches: boolean | undefined;
+    // What the field now reads, quoted as the text shows it; a batch step that stops on a mismatch quotes it too.
+    let quoted: string | undefined;
     if (set?.password === true) {
       done = `Set ${element}: the value was set; password fields cannot be read back.`;
     } else if (typeof set?.read_back !== "string") {
       done = `Set the value of ${element}, but it could not be read back. Take a screenshot to check the field before continuing.`;
     } else if (set.read_back_matches === true) {
+      matches = true;
       done = `Set the value of ${element}; it reads back as sent.`;
     } else {
-      done =
-        `Set the value of ${element}, but it now reads "${escapeAppText(cutValue(set.read_back, typeof set.read_back_length === "number" ? set.read_back_length : undefined))}", not what was sent: the app may have formatted or ignored it. ` +
-        "Take a screenshot to check the field before continuing.";
+      matches = false;
+      quoted = escapeAppText(cutValue(set.read_back, typeof set.read_back_length === "number" ? set.read_back_length : undefined));
+      done = `Set the value of ${element}, but it now reads "${quoted}", not what was sent: the app may have formatted or ignored it. ` + "Take a screenshot to check the field before continuing.";
     }
-    if (set?.restore_failed === true) return { text: [done, restoreFailedMessage(set, "value change")], structuredContent: { restore_failed: true }, helperResult: set };
-    if (set?.foreground_restored === true) return { text: [done, RESTORED_MESSAGE, ...foregroundChangedMessage(set, info, "value change")], structuredContent: { foreground_restored: true }, helperResult: set };
-    return { text: [done, ...foregroundChangedMessage(set, info, "value change")], helperResult: set };
+    const facts = matches === undefined ? {} : { read_back_matches: matches };
+    const data = quoted === undefined ? {} : { data: { read_back: quoted } };
+    if (set?.restore_failed === true) return { text: [done, restoreFailedMessage(set, "value change")], structuredContent: { ...facts, restore_failed: true }, ...data, helperResult: set };
+    if (set?.foreground_restored === true) return { text: [done, RESTORED_MESSAGE, ...foregroundChangedMessage(set, info, "value change")], structuredContent: { ...facts, foreground_restored: true }, ...data, helperResult: set };
+    return { text: [done, ...foregroundChangedMessage(set, info, "value change")], ...(matches === undefined ? {} : { structuredContent: facts }), ...data, helperResult: set };
   }, { delivery });
 }
 
@@ -2265,7 +2359,7 @@ async function elementActionPrelude(
   args: Record<string, unknown>,
   // Ticket 138: the result's sentences, or with the `structuredContent` the result carries.
   // Ticket 149: and the helper's answer (`helperResult`), whose idle wait the prelude reports.
-  act: (target: ElementTarget) => Promise<string[] | { text: string[]; structuredContent?: Record<string, unknown>; helperResult?: unknown }>,
+  act: (target: ElementTarget) => Promise<string[] | { text: string[]; structuredContent?: Record<string, unknown>; data?: Record<string, unknown>; helperResult?: unknown }>,
   // Absent for the element tools without delivery_mode yet (always foreground, not logged).
   modes?: { delivery: DeliveryMode; refusedInBackground?: BackgroundUnavailableReason; heldModifiers?: readonly string[] },
 ) {
@@ -2299,7 +2393,8 @@ async function elementActionPrelude(
     const idle = delivery === "background" ? idleWait(acted.helperResult) : null;
     const text = idle === null ? acted.text : [...acted.text, ...idle.text];
     const structuredContent = idle === null ? acted.structuredContent : { ...acted.structuredContent, ...idle.structuredContent };
-    return structuredContent === undefined ? done(text.join(" ")) : done(text.join(" "), { structuredContent });
+    // Set-value-trust ticket 03: `data` also hands over the sentences after the first (the foreground and idle-wait notices), for a batch step that fails on its read-back.
+    return done(text.join(" "), { ...(structuredContent === undefined ? {} : { structuredContent }), ...(acted.data === undefined ? {} : { data: { ...acted.data, notices: text.slice(1) } }) });
   } finally {
     session.noteActivity();
   }

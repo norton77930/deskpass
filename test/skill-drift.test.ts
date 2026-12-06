@@ -99,6 +99,43 @@ test("every error code the skill names appears in the server or helper source", 
   assert.deepEqual(unknown, [], `the skill names error codes found nowhere in src/ or helper/src/: ${unknown.join(", ")}`);
 });
 
+test("set-value-trust ticket 06: the skill says what set_value does and does not take, and what a read-back mismatch does to a batch", async () => {
+  const skill = await readFile(join(SKILL_DIR, "SKILL.md"), "utf8");
+  const sentences = skill.split(/(?<=[.:;])\s+/);
+  const about = (pattern: RegExp) => sentences.filter((sentence) => pattern.test(sentence)).join(" ");
+  // A web select box and a date input are not for set_value: focus, then keys.
+  const web = about(/select box/);
+  assert.match(web, /date input/);
+  assert.match(web, /`set_value` does not change/);
+  assert.match(web, /focus/);
+  assert.match(web, /press keys/);
+  // The file name box of a file dialog takes it; it still does not move the focus, and submitting is by button.
+  const fileDialog = about(/file name box of a file dialog/);
+  assert.match(fileDialog, /`computer_set_value`/);
+  assert.match(skill, /file name box of a file dialog[^\n]*so that the dialog uses it, also when the box was prefilled/);
+  assert.match(skill, /file name box of a file dialog[^\n]*It still does not move the focus: submit with the Save or Open button/);
+  assert.match(skill, /Old-style file dialogs and an Office app's own Save As screen are not recognised/);
+  // A batch stops on read_back_mismatch, and what to do then.
+  assert.match(skill, /`read_back_mismatch` \(`sent: true`, `outcome: unknown`\), and the steps after it are not run/);
+  assert.match(skill, /read_back_mismatch[^\n]*look at the window first, send only what is missing in a new batch under a new `action_id`, and never redo the whole batch/);
+  assert.match(skill, /`read_back_matches`/);
+  // The error reference has the code under its own heading, as a batch-step-only code.
+  const errors = await readFile(join(SKILL_DIR, "references", "errors.md"), "utf8");
+  assert.ok(headingCodeMentions(errors).includes("read_back_mismatch"));
+  const entry = /### `read_back_mismatch`([\s\S]*?)(?=\n### )/.exec(errors)?.[1] ?? "";
+  assert.match(entry, /`set_value` step of a `computer_batch`/);
+  assert.match(entry, /Only a batch step gives this code/);
+  assert.match(entry, /`sent` is `true` and `outcome` is `unknown`/);
+  assert.match(entry, /new `action_id`/);
+});
+
+test("set-value-trust ticket 08: the skill says a File Explorer rename is set_value on the item, with no select first", async () => {
+  const skill = await readFile(join(SKILL_DIR, "SKILL.md"), "utf8");
+  assert.match(skill, /rename a file or folder in File Explorer[^\n]*`computer_set_value` on its list item/);
+  assert.match(skill, /You need no `select` before it/);
+  assert.match(skill, /This changes the user's selection in that window/);
+});
+
 test("the mention recognisers pick up names and codes and leave ordinary words alone", () => {
   assert.deepEqual(toolMentions("Use `computer_click` or computer_get_ui_tree; the computer_* tools; a computer is"), ["computer_click", "computer_get_ui_tree"]);
   assert.deepEqual(errorCodeMentions("`stale_screenshot`, `interrupted`, plain_text, `computer_click`, `Not_Code`"), ["stale_screenshot"]);
