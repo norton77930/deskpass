@@ -1,29 +1,83 @@
+<p align="center">
+  <img src="docs/logo.svg" width="64" height="64" alt="Deskpass logo">
+</p>
+
 <h1 align="center">Deskpass</h1>
 
-<h3 align="center">讓 coding agent 使用你的 Windows 桌面,一次一個 App。</h3>
+<h3 align="center">AI 碰你的 App 之前,先問過你。</h3>
 
 <p align="center">
-  Deskpass 是 Windows 上的 computer use MCP server。你的 coding agent 可以看、<br>
-  點擊、在桌面 App 裡打字,而哪些 App 可以碰,由你決定。
+  Windows 上的 computer use MCP server。每個 App 都要你點頭,<br>
+  AI 在背景做事,按 Ctrl+Alt+Esc 就停。
 </p>
+
+<p align="center">
+  <img src="docs/media/readme-approve-zh-TW.gif" width="100%"
+    alt="終端機要求開啟深色模式;「Deskpass:核准操作 App」視窗詢問是否允許「設定」,按鈕有永遠允許、本次允許與拒絕;按下本次允許後,設定裡的深色模式打開">
+</p>
+
+<p align="center"><sub>用 Deskpass 對話框的真實文字做成的動畫,不是螢幕錄影:agent 要用「設定」,按「本次允許」放行,深色模式就打開了。</sub></p>
 
 <table align="center">
   <tr>
-    <td align="center" width="200"><b>每個 App 都要你核准</b><br><sub>AI 第一次碰一個 App 之前,會先跳出視窗問你</sub></td>
-    <td align="center" width="200"><b>在背景操作</b><br><sub>按鈕、核取方塊、欄位都在背景改,不搶你的焦點</sub></td>
-    <td align="center" width="200"><b>Ctrl+Alt+Esc 就停</b><br><sub>任何時候、在任何 App 裡都有效</sub></td>
-    <td align="center" width="200"><b>先讀 UI 樹</b><br><sub>依角色、名稱與狀態找控制項,不只看像素</sub></td>
+    <td align="center" width="220"><h2>21</h2>個 MCP 工具<br><sub>UI 樹、點擊、打字、讀文字、等待、批次</sub></td>
+    <td align="center" width="220"><h2>每個</h2>App 都先問你<br><sub>沒有回答就視為拒絕</sub></td>
+    <td align="center" width="220"><h2>0</h2>系統管理員權限<br><sub>裝在使用者帳號下,不需建置工具</sub></td>
   </tr>
 </table>
 
 <p align="center">
   <a href="https://github.com/norton77930/deskpass/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/norton77930/deskpass/ci.yml?branch=master&style=flat-square&labelColor=16181d&label=CI" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square&labelColor=16181d" alt="MIT 授權"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-2ea44f?style=flat-square&labelColor=16181d" alt="平台:Windows 10 與 11">
 </p>
 
 <p align="center">
-  <a href="#安裝"><b>安裝</b></a> · <a href="#mcp-client-設定">MCP client 設定</a> · <a href="#運作方式">運作方式</a> · <a href="#證據">證據</a> · <a href="README.md">English</a>
+  <a href="#安裝"><b>安裝</b></a> · <a href="#每個-app-都先問過你">核准怎麼運作</a> · <a href="#為什麼不用截圖加座標點擊的-computer-use">比較</a> · <a href="#運作方式">運作方式</a> · <a href="#證據">證據</a> · <a href="README.md">English</a>
 </p>
+
+## 每個 App 都先問過你
+
+AI 第一次要用某個 App 時,Deskpass 會跳出視窗問你,沒有回答就視為拒絕。「本次允許」只到
+這個 session 結束;「永遠允許」只對有簽章的 App 提供,可以在設定網頁撤銷。終端機、登錄
+編輯程式、工作管理員與 UAC 視窗一律封鎖;瀏覽器、郵件、檔案總管與密碼管理工具每個 session
+都要問。會影響 App 以外的組合鍵,例如任何含 Win 鍵的組合、`alt+f4` 或 `alt+tab`,要另外同意。
+
+## 在背景做事,你照常打字
+
+<p align="center">
+  <img src="docs/media/readme-background-zh-TW.gif" width="100%"
+    alt="使用者在一個視窗繼續打週會備忘,旁邊的設定在「AI 正在操作」提示下逐一切換開關;使用者的滑鼠游標停在原地沒被動到">
+</p>
+
+按鈕、核取方塊、清單與欄位的動作以及捲動,都經 UI Automation 完成,不把視窗帶到前面,也
+不移動你的游標。每個動作前,Deskpass 先等你的鍵盤停 0.3 秒;App 還是搶走前景時,立刻還給
+你。背景做不到的動作會被拒絕(`background_unavailable`),不會悄悄佔走你的畫面。
+
+## 讀 UI 樹而不是猜像素
+
+<p align="center">
+  <img src="docs/media/readme-uitree-zh-TW.gif" width="100%"
+    alt="左邊的準星在截圖上約 812, 344 處猶豫;右邊的 UI 樹列出 Button Open 與 Button Save,第 12 號元素反白,click 12 成功">
+</p>
+
+`computer_get_ui_tree` 列出視窗的控制項,附上編號、角色、值與狀態。AI 依編號點擊元素並讀回
+新狀態,`computer_set_value` 一次寫入整個欄位並確認,`computer_read_text` 不靠截圖就能讀
+文字。網頁內容與畫布仍然可以用截圖與放大處理。
+
+## Ctrl+Alt+Esc 隨時喊停
+
+<p align="center">
+  <img src="docs/media/readme-stop-zh-TW.gif" width="100%"
+    alt="按下 Ctrl、Alt 與 Esc;「AI 正在操作」的外框消失,終端機顯示 stopped_by_user 與「你已停止」">
+</p>
+
+實體的 Ctrl+Alt+Esc 任何時候、在任何 App 裡都能停止 AI;AI 在前景操作時,單按 Esc 也可以。
+AI 自己送出的按鍵不算。停止之後,Deskpass 會先問你,AI 才能繼續。
+
+34 秒看懂整個概念:
+
+https://github.com/user-attachments/assets/3af6d968-6e7e-4693-b9d5-140efb5f72a3
 
 ## 為什麼不用截圖加座標點擊的 computer use?
 
@@ -70,6 +124,9 @@
 定義、複製到剪貼簿,給其他 client 使用(見 [MCP client 設定](#mcp-client-設定))。完成後
 重新啟動你的 AI client。
 
+<details>
+<summary><b>Agent skill、SmartScreen、介面語言與解除安裝</b></summary>
+
 **Agent skill:** 安裝腳本也會裝上 `deskpass` skill。它是一份簡短的指引,教 AI 把這些工具用好
 (先讀 UI 樹再截圖、在背景對元素操作、把幾個步驟合成一批並等條件成立、用讀文字取代截圖、
 依錯誤碼恢復)。
@@ -111,11 +168,16 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Deskpass\un
 `CLAUDE_CONFIG_DIR` 變了,舊位置的那一份會留著);沒有標記的資料夾會保留,並說明原因。其他
 skill 與該資料夾裡的其他東西都不會動。安裝資料夾裡的那一份隨程式檔一起刪除。
 
+</details>
+
 ## 運作方式
 
 Deskpass 分成兩個行程。Node.js 的 MCP server 負責所有政策判斷:核准、風險等級、單一
 操作者鎖、停止狀態、截圖縮放與動作日誌。Rust helper 只執行交代給它的 Win32 工作:擷取
 視窗、UI Automation、輸入、邊框與角落提示、核准對話框,以及停止鍵。
+
+<details>
+<summary><b>每個機制的細節</b>:核准、Windows Terminal 解除封鎖、UI 樹、讀文字、等待、背景操作、停止鍵、組合鍵同意、<code>action_id</code>、日誌</summary>
 
 - **逐 App 核准。** AI 第一次要用某個 App 時會問你。「本次允許」只到這個 session 結束;
   「永遠允許」只對有簽章的 App 提供,記在有簽章保護的授權檔裡。終端機、登錄編輯程式、
@@ -175,6 +237,8 @@ Deskpass 分成兩個行程。Node.js 的 MCP server 負責所有政策判斷:�
   不會拒絕。
 - **日誌不記內容。** 日誌記下每個動作與它操作的 App,不記輸入的文字、剪貼簿內容或截圖。
   會改變狀態的呼叫失敗時還會記下 `outcome`,帶 `action_id` 的呼叫還會記下編號與是否為重播。
+
+</details>
 
 設計說明、每個工具與技術限制見 [docs/development.md](docs/development.md)(英文)。
 術語定義在 [CONTEXT.md](CONTEXT.md),設計決定在 [docs/adr/](docs/adr/)。

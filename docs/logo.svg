@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="Deskpass logo">
+  <defs>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8946f"/>
+      <stop offset="1" stop-color="#79b8ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#lg)"/>
+  <rect x="24" y="30" width="72" height="50" rx="9" fill="#10100f"/>
+  <circle cx="32" cy="36" r="2.6" fill="#e8946f"/>
+  <circle cx="40" cy="36" r="2.6" fill="#e8c06f"/>
+  <circle cx="48" cy="36" r="2.6" fill="#6fe8a0"/>
+  <path d="M42 62 L54 73 L78 49" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="44" y="88" width="32" height="7" rx="3.5" fill="#10100f"/>
+</svg>

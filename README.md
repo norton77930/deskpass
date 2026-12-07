@@ -1,29 +1,92 @@
+<p align="center">
+  <img src="docs/logo.svg" width="64" height="64" alt="Deskpass logo">
+</p>
+
 <h1 align="center">Deskpass</h1>
 
-<h3 align="center">Let coding agents use your Windows desktop, one app at a time.</h3>
+<h3 align="center">Your coding agent asks before it touches an app.</h3>
 
 <p align="center">
-  Deskpass is a computer use MCP server for Windows. Your coding agent can see,<br>
-  click and type in desktop apps, and you stay in charge of which ones.
+  A computer use MCP server for Windows. Each app needs your OK,<br>
+  the work runs in the background, and Ctrl+Alt+Esc stops it.
 </p>
+
+<p align="center">
+  <img src="docs/media/readme-approve-en.gif" width="100%"
+    alt="A terminal asks to turn on dark mode; the Deskpass: Approve app window asks about Settings with Always allow, Allow once and Deny; Allow once is pressed and Settings switches Dark mode on">
+</p>
+
+<p align="center"><sub>An animation built from Deskpass's own dialog text, not a screen recording: the agent asks for Settings, Allow once lets it in, and Dark mode goes on.</sub></p>
 
 <table align="center">
   <tr>
-    <td align="center" width="200"><b>Every app needs your approval</b><br><sub>a dialog asks before the AI touches an app for the first time</sub></td>
-    <td align="center" width="200"><b>Works in the background</b><br><sub>buttons, checkboxes and fields change without taking your focus</sub></td>
-    <td align="center" width="200"><b>Ctrl+Alt+Esc stops it</b><br><sub>at any time, from any app</sub></td>
-    <td align="center" width="200"><b>Reads the UI tree first</b><br><sub>controls by role, name and state, not only pixels</sub></td>
+    <td align="center" width="220"><h2>21</h2>MCP tools<br><sub>UI tree, click, type, read text, wait, batch</sub></td>
+    <td align="center" width="220"><h2>Every</h2>app asks first<br><sub>no answer counts as a refusal</sub></td>
+    <td align="center" width="220"><h2>0</h2>admin rights<br><sub>per-user install, no build tools</sub></td>
   </tr>
 </table>
 
 <p align="center">
   <a href="https://github.com/norton77930/deskpass/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/norton77930/deskpass/ci.yml?branch=master&style=flat-square&labelColor=16181d&label=CI" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square&labelColor=16181d" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%C2%B7%2011-2ea44f?style=flat-square&labelColor=16181d" alt="Platform: Windows 10 and 11">
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> · <a href="#mcp-client-setup">MCP client setup</a> · <a href="#how-it-works">How it works</a> · <a href="#evidence">Evidence</a> · <a href="README.zh-TW.md">繁體中文</a>
+  <a href="#install"><b>Install</b></a> · <a href="#it-asks-before-it-touches-an-app">How consent works</a> · <a href="#why-not-screenshot-and-click-computer-use">Compare</a> · <a href="#how-it-works">How it works</a> · <a href="#evidence">Evidence</a> · <a href="README.zh-TW.md">繁體中文</a>
 </p>
+
+## It asks before it touches an app
+
+The first time the AI wants an app, a Deskpass window asks you, and no answer
+counts as a refusal. **Allow once** lasts for the session; **Always allow** is
+offered only for signed apps and can be revoked on the settings page. Terminals,
+the Registry Editor, Task Manager and UAC prompts are blocked; browsers, mail,
+the file manager and password managers are asked every session. Key
+combinations that reach beyond the app, such as anything with the Win key,
+`alt+f4` or `alt+tab`, need a consent of their own.
+
+## Works in the background
+
+<p align="center">
+  <img src="docs/media/readme-background-en.gif" width="100%"
+    alt="The user keeps typing meeting notes in one window while, beside it, Settings switches flip on and off under an AI is operating notice; the user's mouse pointer stays where it was">
+</p>
+
+Button, checkbox, list and field actions and scrolling run through UI
+Automation without bringing the window forward or moving your pointer. Deskpass
+waits until your keyboard has been idle for 0.3 seconds before each one, and if
+the app grabs the foreground anyway, it is handed back at once. An action that
+cannot run in the background is refused (`background_unavailable`) instead of
+quietly taking your screen.
+
+## Reads the UI tree, not pixels
+
+<p align="center">
+  <img src="docs/media/readme-uitree-en.gif" width="100%"
+    alt="On the left a crosshair hesitates over a screenshot at about 812, 344; on the right the UI tree lists Button Open and Button Save, element 12 is highlighted and click 12 succeeds">
+</p>
+
+`computer_get_ui_tree` lists a window's controls with numbers, roles, values and
+states. The AI clicks an element by its number and reads the new state back,
+`computer_set_value` writes a whole field and checks it, and `computer_read_text`
+reads text without a screenshot. Screenshots and zoom are still there for web
+content and canvases.
+
+## Ctrl+Alt+Esc stops it
+
+<p align="center">
+  <img src="docs/media/readme-stop-en.gif" width="100%"
+    alt="The Ctrl, Alt and Esc keys are pressed; the AI is operating border disappears and the terminal shows stopped_by_user and You stopped it">
+</p>
+
+A physical Ctrl+Alt+Esc stops the AI at any time, from any app; a single Esc
+stops it while it works in the foreground. Keys the AI sends itself never count.
+After a stop, Deskpass asks you before the AI may continue.
+
+The whole idea in 34 seconds:
+
+https://github.com/user-attachments/assets/b6fd9e67-86ad-419e-9310-ff57b3a82c80
 
 ## Why not screenshot-and-click computer use?
 
@@ -74,6 +137,9 @@ it in Claude Code when `claude` is on PATH, creates the Start menu shortcut
 "Deskpass Settings", and prints the MCP server definition for your machine and
 copies it to the clipboard, for any other client (see
 [MCP client setup](#mcp-client-setup)). Then restart your AI client.
+
+<details>
+<summary><b>The agent skill, SmartScreen, interface language and uninstalling</b></summary>
 
 **Agent skill:** the installer also installs the `deskpass` skill, a short guide
 that teaches an AI how to use the tools well (read the UI tree before taking a
@@ -130,6 +196,8 @@ marker is kept and the uninstaller says why. Other skills and everything else
 in that folder are not touched. The copy in the install folder goes with the
 program files.
 
+</details>
+
 ## How it works
 
 Deskpass has two processes. A Node.js MCP server holds every policy decision:
@@ -137,6 +205,9 @@ approval, risk tiers, the single-operator lock, the stop state, screenshot
 scaling and the action log. A Rust helper does the Win32 work it is told to do:
 window capture, UI Automation, input, the border and corner notice, the approval
 dialog and the stop keys.
+
+<details>
+<summary><b>Every mechanism in detail</b>: approval, the Windows Terminal unlock, the UI tree, reading text, waiting, background delivery, stop keys, key consent, <code>action_id</code>, logs</summary>
 
 - **Per-app approval.** The first time the AI wants an app, you are asked. "Allow
   once" lasts for the session; "Always allow" is offered only for signed apps
@@ -233,6 +304,8 @@ dialog and the stop keys.
   never typed text, clipboard contents or screenshots. For a failed call that changes
   something it also records the `outcome`, and for a call with an `action_id` the id
   and whether the call was a replay.
+
+</details>
 
 Design notes, every tool, and the technical limits are in
 [docs/development.md](docs/development.md). The terms are defined in
